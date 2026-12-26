@@ -19,9 +19,14 @@ interface. Changes apply immediately and are saved on the device two seconds lat
 
 ## Linux
 
-The window needs a Vulkan driver, `wgpu-native` v29 and some development packages:
-[Blood's UI guide](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/ui/README.md) lists them. Without them, only the command line
-works.
+The window needs a Vulkan driver and, to build it, Clang 19 or later, LLD and these libraries. On Ubuntu or Debian:
+
+```sh
+sudo apt install clang lld libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
+```
+
+It also needs [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29. Put its `include` and `lib` folders in `/usr/local`:
+Blood doesn't accept them anywhere else. Without the libraries, only the command line works.
 
 Recent kernels have their own mixer for the Vocaster, which can't share it with the editor. These files turn that mixer off, so
 `alsamixer` and `alsa-scarlett-gui` lose its controls, and let you use the Vocaster without `sudo`. Sound keeps working.

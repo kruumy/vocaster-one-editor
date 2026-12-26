@@ -39,22 +39,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -yqq --no-install-recommends lld libwayland-dev libxcb1-dev libxcb-randr0-dev \
+          sudo apt-get install -yqq --no-install-recommends lld patchelf libwayland-dev libxcb1-dev libxcb-randr0-dev \
             libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
-          prefix="$RUNNER_TEMP/wgpu-native"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
             "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
           echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c
-          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$prefix"
-          mkdir -p dist
-          cp "$prefix/lib/libwgpu_native.so" dist/
-          # Blood ignores CPATH, so its UI guide passes these through a wrapper. $ORIGIN finds the copy beside the program.
-          cat > "$RUNNER_TEMP/wgpu-cc" <<EOF
-          #!/bin/sh
-          exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'\$ORIGIN' "\$@"
-          EOF
-          chmod +x "$RUNNER_TEMP/wgpu-cc"
-          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-cc" >> "$GITHUB_ENV"
+          # Blood lets packages use headers from the system's folders only.
+          sudo unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/*' lib/libwgpu_native.so -d /usr/local
 
       - name: Install Blood
         if: runner.os != 'Windows'
@@ -83,6 +74,15 @@ jobs:
           mkdir -p dist
           blood build vocaster.main -o "dist/${{ matrix.program }}"
 
+      - name: Pack the window's library with the program
+        if: runner.os == 'Linux'
+        run: |
+          # Fails if the program was built without a window.
+          ldd dist/vocaster | grep -F libwgpu_native.so
+          sudo mv /usr/local/lib/libwgpu_native.so dist/
+          patchelf --add-rpath '$ORIGIN' dist/vocaster
+          cp -r linux dist/
+
       # Runners have no Vocaster, so this shows that the program starts and can search for one.
       - name: Look for a Vocaster
         run: |
@@ -92,9 +92,7 @@ jobs:
 
       # An archive, because artifacts lose the executable bit.
       - name: Pack
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then cp -r linux dist/; fi
-          tar -czf "vocaster-${{ matrix.name }}.tar.gz" -C dist .
+        run: tar -czf "vocaster-${{ matrix.name }}.tar.gz" -C dist .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
