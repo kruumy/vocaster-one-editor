@@ -3,9 +3,7 @@
 Edit a Focusrite Vocaster One without Vocaster Hub: one native program with a window and a command line, for Windows, macOS
 and Linux, written in [Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
 
-The macOS and Linux versions are new and haven't been tried on a real Vocaster yet. Linux has no window for now.
-
-![The editor window: microphone, mixer, Enhance, EQ and device settings](screenshot.png)
+![The editor window](screenshot.png)
 
 ```sh
 blood build vocaster.main -o vocaster.exe  # Windows
@@ -13,10 +11,6 @@ blood build vocaster.main -o vocaster      # macOS and Linux
 ```
 
 macOS needs version 15 or later on Apple silicon, and the Xcode Command Line Tools 16.3 or later. For Linux, see [below](#linux).
-
-On Windows and macOS, run the program without arguments to open the window. Close Vocaster Hub first: only one program can hold
-the control interface. Changes apply immediately and are saved on the device two seconds later, so the editor only has to run
-while you edit.
 
 ## Linux
 
@@ -37,15 +31,13 @@ Then restart the computer. To undo it, delete both files and restart.
 
 ## Command line
 
-On macOS and Linux, write `./vocaster` instead of `.\vocaster.exe`.
-
 ```sh
-.\vocaster.exe status
-.\vocaster.exe set gain 45
-.\vocaster.exe mix aux -12
-.\vocaster.exe preset warm
-.\vocaster.exe export my-voice.json
-.\vocaster.exe import my-voice.json
+vocaster status
+vocaster set gain 45
+vocaster mix aux -12
+vocaster preset warm
+vocaster export my-voice.json
+vocaster import my-voice.json
 ```
 
 `vocaster --help` lists the rest, and `status` shows the names that `get` and `set` take. Settings files are saved and applied
