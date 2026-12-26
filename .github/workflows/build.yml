@@ -54,7 +54,7 @@ jobs:
         shell: pwsh
         run: |
           $script = "$env:RUNNER_TEMP\install.ps1"
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script -MaximumRetryCount 3 -RetryIntervalSec 5
           & $script -Version $env:BLOOD_VERSION
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
 
