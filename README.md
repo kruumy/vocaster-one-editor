@@ -3,7 +3,7 @@
 Edit a Focusrite Vocaster One without Vocaster Hub: one native program with a window and a command line, for Windows, macOS
 and Linux, written in [Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
 
-The macOS and Linux versions are new and haven't been tried on a real Vocaster yet.
+The macOS and Linux versions are new and haven't been tried on a real Vocaster yet. Linux has no window for now.
 
 ![The editor window: microphone, mixer, Enhance, EQ and device settings](screenshot.png)
 
@@ -14,19 +14,16 @@ blood build vocaster.main -o vocaster      # macOS and Linux
 
 macOS needs version 15 or later on Apple silicon, and the Xcode Command Line Tools 16.3 or later. For Linux, see [below](#linux).
 
-Run the program without arguments to open the window. Close Vocaster Hub first: only one program can hold the control
-interface. Changes apply immediately and are saved on the device two seconds later, so the editor only has to run while you edit.
+On Windows and macOS, run the program without arguments to open the window. Close Vocaster Hub first: only one program can hold
+the control interface. Changes apply immediately and are saved on the device two seconds later, so the editor only has to run
+while you edit.
 
 ## Linux
 
-The window needs a Vulkan driver and, to build it, Clang 19 or later, LLD and these libraries. On Ubuntu or Debian:
-
-```sh
-sudo apt install clang lld libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
-```
-
-It also needs [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29. Put its `include` and `lib` folders in `/usr/local`:
-Blood doesn't accept them anywhere else. Without the libraries, only the command line works.
+Only the command line works on Linux for now. Blood 0.0.23
+[can't build its Linux window code](https://github.com/anomalyco/blood/issues/229) for programs like this one, and the build fails if
+the development packages for Wayland, XCB and xkbcommon, or for FreeType, HarfBuzz and Fontconfig, are installed. Building needs
+Clang 19 or later and LLD.
 
 Recent kernels have their own mixer for the Vocaster, which can't share it with the editor. These files turn that mixer off, so
 `alsamixer` and `alsa-scarlett-gui` lose its controls, and let you use the Vocaster without `sudo`. Sound keeps working.
