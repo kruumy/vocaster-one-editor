@@ -1,7 +1,7 @@
-/// Talks to the Vocaster on macOS and Linux. The system calls are in `native/`, behind `usb.h`.
+/// Talks to the Vocaster on macOS. The system calls are in `native/usb_mac.m`.
 namespace vocaster
 
-@target(os = "macos", os = "linux")
+@target(os = "macos")
 pub shareable extern service NativeUsb {
     fn open(mut handle: u64) -> i32 = "vocaster_usb_open";
     fn send(handle: u64, request: u8, data: [u8]) -> i32 = "vocaster_usb_send";
@@ -10,16 +10,12 @@ pub shareable extern service NativeUsb {
     fn close(handle: u64) = "vocaster_usb_close";
 }
 
-// As in usb.h.
+// As in usb_mac.m.
 priv const USB_BUSY: i32 = -10001
-priv const USB_DENIED: i32 = -10002
-priv const USB_MIXER_DRIVER: i32 = -10003
 
 priv fn usb_failure(action: str, code: i32) -> DeviceError {
     let reason = match code {
         USB_BUSY => "another program is using it. Close Vocaster Hub and any other editor"
-        USB_DENIED => "you aren't allowed to use it. Install the udev rule, as the README's Linux section describes"
-        USB_MIXER_DRIVER => "Linux's own Vocaster mixer is using it. Turn that off, as the README's Linux section describes"
         _ => "USB error $code"
     }
     DeviceError { message: "$action: $reason" }

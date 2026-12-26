@@ -1,8 +1,12 @@
-#include "usb.h"
-
+// The Vocaster's control interface on macOS. Called from src/macos.blood.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOUSBHost/IOUSBHost.h>
+
+enum { VENDOR = 0x1235, PRODUCT = 0x8216, INTERFACE = 3, NOTIFY_PIPE = 0x83, TIMEOUT_MS = 1000 };
+
+// Other failures are a negative IOReturn. This is outside their range.
+enum { USB_BUSY = -10001 };
 
 @interface VocasterLink : NSObject
 @property IOUSBHostInterface *interface;
@@ -27,6 +31,7 @@ static io_service_t find(void) {
     return IOServiceGetMatchingService(kIOMainPortDefault, (__bridge_retained CFDictionaryRef)wanted);
 }
 
+// Returns 1, or 0 if no Vocaster One is plugged in.
 int32_t vocaster_usb_open(uint64_t *handle) {
     @autoreleasepool {
         io_service_t service = find();
@@ -73,6 +78,7 @@ int32_t vocaster_usb_send(uint64_t handle, uint8_t request, const uint8_t *data,
     }
 }
 
+// Returns how many bytes arrived.
 int32_t vocaster_usb_receive(uint64_t handle, uint8_t request, uint8_t *data, size_t size) {
     @autoreleasepool {
         NSMutableData *reply = [NSMutableData dataWithLength:size];
@@ -82,6 +88,7 @@ int32_t vocaster_usb_receive(uint64_t handle, uint8_t request, uint8_t *data, si
     }
 }
 
+// Returns how many bytes arrived, or 0 if none did in time.
 int32_t vocaster_usb_notification(uint64_t handle, uint8_t *data, size_t size) {
     @autoreleasepool {
         IOUSBHostPipe *pipe = link_of(handle).notifications;

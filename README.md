@@ -1,33 +1,19 @@
 # Vocaster One editor
 
-Edit a Focusrite Vocaster One without Vocaster Hub: one native program with a window and a command line, for Windows, macOS
-and Linux, written in [Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
+Edit a Focusrite Vocaster One without Vocaster Hub: one native program with a window and a command line, for Windows and
+macOS, written in [Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
 
 ![The editor window](screenshot.png)
 
 ```sh
 blood build vocaster.main -o vocaster.exe  # Windows
-blood build vocaster.main -o vocaster      # macOS and Linux
+blood build vocaster.main -o vocaster      # macOS
 ```
 
-macOS needs version 15 or later on Apple silicon, and the Xcode Command Line Tools 16.3 or later. For Linux, see [below](#linux).
+macOS needs version 15 or later on Apple silicon, and the Xcode Command Line Tools 16.3 or later.
 
-## Linux
-
-Only the command line works on Linux for now. Blood 0.0.23
-[can't build its Linux window code](https://github.com/anomalyco/blood/issues/229) for programs like this one, and the build fails if
-the development packages for Wayland, XCB and xkbcommon, or for FreeType, HarfBuzz and Fontconfig, are installed. Building needs
-Clang 19 or later and LLD.
-
-Recent kernels have their own mixer for the Vocaster, which can't share it with the editor. These files turn that mixer off, so
-`alsamixer` and `alsa-scarlett-gui` lose its controls, and let you use the Vocaster without `sudo`. Sound keeps working.
-
-```sh
-sudo cp linux/70-vocaster.rules /etc/udev/rules.d/
-sudo cp linux/vocaster.conf /etc/modprobe.d/
-```
-
-Then restart the computer. To undo it, delete both files and restart.
+On Linux, use [alsa-scarlett-gui](https://github.com/geoffreybennett/alsa-scarlett-gui), which works with the kernel's own Vocaster
+mixer.
 
 ## Command line
 
@@ -56,5 +42,5 @@ blood test
 - `blood run vocaster.demo.main` opens the editor on a simulated Vocaster.
 - `blood run vocaster.hardware_check.main` checks a connected one. It briefly changes the sound, then restores it.
 
-The Blood code uses no `std.Unsafe`. All calls into Windows' USB API are in [windows.blood](src/windows.blood). macOS and Linux go
-through [unix.blood](src/unix.blood) to a small C file each in [native](native/). [PROTOCOL.md](PROTOCOL.md) describes what they carry.
+The Blood code uses no `std.Unsafe`. All calls into Windows' USB API are in [windows.blood](src/windows.blood). macOS goes
+through [macos.blood](src/macos.blood) to [usb_mac.m](native/usb_mac.m). [PROTOCOL.md](PROTOCOL.md) describes what they carry.

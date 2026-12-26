@@ -27,19 +27,10 @@ jobs:
         include:
           - { name: windows-x64, runner: windows-2025, program: vocaster.exe }
           - { name: macos-arm64, runner: macos-15, program: vocaster }
-          - { name: linux-x64, runner: ubuntu-26.04, program: vocaster }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # Without the window's libraries, so only the command line works: Blood 0.0.23 can't compile its Linux window code
-      # in a downloaded package. See https://github.com/anomalyco/blood/issues/229.
-      - name: Install LLD
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -yqq --no-install-recommends lld
 
       - name: Install Blood
         if: runner.os != 'Windows'
@@ -77,9 +68,7 @@ jobs:
 
       # An archive, because artifacts lose the executable bit.
       - name: Pack
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then cp -r linux dist/; fi
-          tar -czf "vocaster-${{ matrix.name }}.tar.gz" -C dist .
+        run: tar -czf "vocaster-${{ matrix.name }}.tar.gz" -C dist .
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

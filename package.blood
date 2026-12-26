@@ -20,7 +20,6 @@ Package {
             c_flags: ["-std=c23", "-fobjc-arc"]
             frameworks: ["Foundation", "IOKit", "IOUSBHost"]
         }
-        linux: Link { c_sources: ["native/usb_linux.c"], c_flags: ["-std=c23"] }
         windows: Link { libs: ["cfgmgr32", "kernel32", "winusb", "user32"] }
     }
 }
