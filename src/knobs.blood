@@ -1,0 +1,170 @@
+/// The names and units the command line uses for single settings.
+namespace vocaster
+
+@derive(Copy, Eq, Show)
+pub enum Knob {
+    Gain, Mute, Phantom, AutoGainTarget
+    Enhance, RumbleCut, Compression, Threshold, Ratio, Knee, Attack, Release, Makeup, EqOn
+    MicOnly, SpeakerMute, PhantomPersist, WelcomeDisk
+}
+
+pub const KNOBS: [Knob; 18] = [
+    .Gain, .Mute, .Phantom, .AutoGainTarget,
+    .Enhance, .RumbleCut, .Compression, .Threshold, .Ratio, .Knee, .Attack, .Release, .Makeup, .EqOn,
+    .MicOnly, .SpeakerMute, .PhantomPersist, .WelcomeDisk,
+]
+
+pub struct Range { pub low: f64, pub high: f64, pub step: f64 = 1.0, pub unit: str }
+
+pub enum Kind {
+    Switch
+    /// On is a frequency.
+    Rumble
+    Number(Range)
+}
+
+pub struct Label { pub name: str, pub about: str, pub kind: Kind = .Switch }
+
+priv fn number(low: f64, high: f64, unit: str) -> Kind { .Number(Range { low, high, unit: unit.clone() }) }
+
+pub fn Knob.label(k: Knob) -> Label {
+    match k {
+        .Gain => Label { name: "gain", about: "microphone gain", kind: number(0.0, 70.0, "dB") }
+        .Mute => Label { name: "mute", about: "microphone mute" }
+        .Phantom => Label { name: "48v", about: "48V phantom power, which can damage some ribbon microphones" }
+        .AutoGainTarget => Label {
+            name: "auto-gain-target", about: "level Auto Gain aims for", kind: number(-30.0, 0.0, "dBFS")
+        }
+        .Enhance => Label { name: "enhance", about: "rumble cut, compressor and EQ together" }
+        .RumbleCut => Label { name: "rumble-cut", about: "high-pass filter", kind: .Rumble }
+        .Compression => Label {
+            name: "compression", about: "one knob for the whole compressor", kind: number(0.0, 100.0, "%")
+        }
+        .Threshold => Label { name: "threshold", about: "compressor threshold", kind: number(-40.0, 0.0, "dB") }
+        .Ratio => Label {
+            name: "ratio", about: "compressor ratio"
+            kind: .Number(Range { low: 1.0, high: 50.0, step: 0.5, unit: ":1" })
+        }
+        .Knee => Label { name: "knee", about: "compressor knee", kind: number(0.0, 10.0, "dB") }
+        .Attack => Label { name: "attack", about: "compressor attack", kind: number(1.0, 127.0, "ms") }
+        .Release => Label { name: "release", about: "compressor release", kind: number(1.0, 127.0, "ms") }
+        .Makeup => Label { name: "makeup", about: "compressor make-up gain", kind: number(0.0, 24.0, "dB") }
+        .EqOn => Label { name: "eq", about: "equalizer" }
+        .MicOnly => Label { name: "mic-only", about: "send just the mic to PC apps, for OBS" }
+        .SpeakerMute => Label { name: "mute-speakers", about: "speaker mute; headphones keep working" }
+        .PhantomPersist => Label { name: "keep-48v", about: "leave 48V on after a power cycle" }
+        .WelcomeDisk => Label { name: "welcome-disk", about: "show the Vocaster disk; applies after replugging" }
+    }
+}
+
+/// The setting behind a plain on/off knob.
+priv fn Knob.setting(k: Knob) -> Option<Setting> {
+    match k {
+        .Mute => .Some(.Mute)
+        .Phantom => .Some(.Phantom)
+        .Enhance => .Some(.Enhance)
+        .EqOn => .Some(.EqOn)
+        .PhantomPersist => .Some(.PhantomPersist)
+        .WelcomeDisk => .Some(.WelcomeDisk)
+        _ => .None
+    }
+}
+
+/// Whether this knob belongs to a part of Enhance, which is silent unless Enhance is on.
+pub fn Knob.is_part_of_enhance(k: Knob) -> bool {
+    k is .RumbleCut | .Compression | .Threshold | .Ratio | .Knee | .Attack | .Release | .Makeup | .EqOn
+}
+
+pub fn State.knob_value(s: State, k: Knob) -> f64 {
+    let c = s.compressor()
+    match k {
+        .Gain => s.value(.Gain).to_f64()
+        .AutoGainTarget => 0.0 - s.value(.AutoGainTarget).to_f64()
+        .RumbleCut => s.high_pass() ?? 0.0
+        .Compression => c.amount()
+        .Threshold => c.threshold
+        .Ratio => c.ratio
+        .Knee => c.knee
+        .Attack => c.attack
+        .Release => c.release
+        .Makeup => c.makeup
+        .MicOnly => if s.mic_only == .Some(true) { 1.0 } else { 0.0 }
+        .SpeakerMute => if s.speakers_muted() { 1.0 } else { 0.0 }
+        _ => if k.setting() is .Some(setting) { s.value(setting).to_f64() } else { 0.0 }
+    }
+}
+
+pub fn Edit.set_knob(mut e: Edit, k: Knob, x: f64) {
+    let c = e.state.compressor()
+    c.enabled = true
+    match k {
+        .Gain => e.set_value(.Gain, x.round().to_i32())
+        .AutoGainTarget => e.set_value(.AutoGainTarget, -x.round().to_i32())
+        .RumbleCut => e.set_high_pass(if x == 0.0 { .None } else { .Some(x) })
+        .Compression => e.set_compressor(vocaster.dsp.compressor_from_amount(x))
+        .Threshold => e.set_compressor(vocaster.dsp.Compressor { threshold: x, ..c })
+        .Ratio => e.set_compressor(vocaster.dsp.Compressor { ratio: x, ..c })
+        .Knee => e.set_compressor(vocaster.dsp.Compressor { knee: x, ..c })
+        .Attack => e.set_compressor(vocaster.dsp.Compressor { attack: x, ..c })
+        .Release => e.set_compressor(vocaster.dsp.Compressor { release: x, ..c })
+        .Makeup => e.set_compressor(vocaster.dsp.Compressor { makeup: x, ..c })
+        .MicOnly => e.set_mic_only(x != 0.0)
+        .SpeakerMute => e.mute_speakers(x != 0.0)
+        _ => { if k.setting() is .Some(setting) { e.switch(setting, x != 0.0) } }
+    }
+}
+
+/// `x` without needless decimals.
+pub fn short(x: f64) -> str {
+    let tenths = (x * 10.0).round()
+    if tenths % 10.0 == 0.0 { "${(tenths / 10.0).to_i64()}" } else { std.text.fmt_f64_fixed(x, 1) }
+}
+
+pub fn State.knob_text(s: State, k: Knob) -> str {
+    let x = s.knob_value(k)
+    match k.label().kind {
+        .Switch => if x != 0.0 { "on" } else { "off" }
+        .Rumble => if x == 0.0 { "off" } else { "${short(x)} Hz" }
+        .Number(range) => {
+            let gap = if range.unit == ":1" || range.unit == "%" { "" } else { " " }
+            "${short(x)}$gap${range.unit}"
+        }
+    }
+}
+
+priv fn parse_switch(text: str) -> Option<f64> {
+    match text {
+        "on" => .Some(1.0)
+        "off" => .Some(0.0)
+        _ => .None
+    }
+}
+
+/// What `set` accepts for this knob.
+pub fn Knob.choices(k: Knob) -> str {
+    match k.label().kind {
+        .Switch => "on or off"
+        .Rumble => "off, 60 or 80"
+        .Number(range) => "${short(range.low)} to ${short(range.high)}"
+    }
+}
+
+pub fn Knob.parse(k: Knob, text: str) -> f64 fails { Rejected } {
+    let parsed: Option<f64> = match k.label().kind {
+        .Switch => parse_switch(text)
+        .Rumble => match text { "off" => .Some(0.0), "60" => .Some(60.0), "80" => .Some(80.0), _ => .None }
+        .Number(range) => match (try std.num.parse_f64(text)).ok() {
+            .Some(x) if x >= range.low && x <= range.high => .Some(x)
+            _ => .None
+        }
+    }
+    parsed ?? fail Rejected { message: "${k.label().name} takes ${k.choices()}, not \"$text\"" }
+}
+
+pub fn knob_named(name: str) -> Knob fails { Rejected } {
+    for k in KNOBS {
+        if k.label().name == name { return k }
+    }
+    let names: Vec<str> = [k.label().name.clone() for k in KNOBS]
+    fail Rejected { message: "No setting is called \"$name\". There are: ${std.text.join(names, ", ")}" }
+}

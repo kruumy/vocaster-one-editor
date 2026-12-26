@@ -1,0 +1,92 @@
+namespace vocaster.dsp
+
+// Read from a Vocaster One with factory settings, firmware 1749.
+priv const HIGH_PASS: [i32; 10] = [
+    264787635, -529575271, 264787635, 531697479, -263291178, 268435456, -536870912, 268435456, 534698735, -266292598,
+]
+priv const EQ: [i32; 20] = [
+    268133057, -533858845, 265797260, 533858845, -265494862, 272934004, -485013654, 229189079, 485013654, -233687627,
+    228408952, -170623211, 70271428, 231380524, -91002236, 0, 0, 0, 0, 0,
+]
+priv const COMPRESSOR: [i32; 7] = [1, -503316480, 67108864, 50331648, 50331648, 251658240, 83886080]
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+priv fn near_raw(a: i32, b: i32, tolerance: i32) -> bool { (a - b).abs() <= tolerance }
+
+priv fn same_bands(a: [Band], b: [Band]) -> bool {
+    for i in 0..a.len() {
+        if a[i].shape != b[i].shape || !near(a[i].freq, b[i].freq, b[i].freq * 0.01)
+            || !near(a[i].q, b[i].q, 0.01) || !near(a[i].gain, b[i].gain, 0.01) { return false }
+    }
+    a.len() == b.len()
+}
+
+test "factory EQ survives decoding and encoding" {
+    let bands = decode_bands(EQ)
+    assert bands[0].shape is .Peak
+    assert bands[1].shape is .Peak
+    assert bands[2].shape is .Shelf
+    let again = encode_bands(bands)
+    for i in 0..EQ.len() { assert near_raw(again[i], EQ[i], 2000) }
+}
+
+test "factory high-pass is 80 Hz and our poles match it" {
+    assert near(decode_high_pass(HIGH_PASS), 80.0, 0.5)
+    let ours = encode_high_pass(80.0)
+    let poles: [u64; 4] = [3, 4, 8, 9]
+    for i in poles { assert near_raw(ours[i], HIGH_PASS[i], 3000) }
+}
+
+test "Hub presets round-trip" {
+    for preset in PRESETS {
+        let voice = preset.voice()
+        assert same_bands(decode_bands(encode_bands(voice.bands)), voice.bands)
+        assert near(decode_high_pass(encode_high_pass(voice.high_pass)), voice.high_pass, 0.5)
+    }
+}
+
+test "a flat shelf stays a shelf" {
+    let freqs: [f64; 3] = [40.0, 6000.0, 16000.0]
+    let qs: [f64; 2] = [0.3, 6.0]
+    for freq in freqs {
+        for q in qs {
+            let flat = Vec.filled<Band>(3, Band { shape: .Shelf, freq, q, gain: 0.0 })
+            assert same_bands(decode_bands(encode_bands(flat)), flat)
+        }
+    }
+}
+
+test "response matches a band's gain at its centre" {
+    assert near(band_response(Band { freq: 1000.0, q: 1.0, gain: 6.0 }, 1000.0), 6.0, 0.000000001)
+}
+
+test "compressor" {
+    let factory = decode_compressor(COMPRESSOR)
+    assert factory == Compressor { threshold: -30.0, ratio: 4.0, knee: 3.0, attack: 3.0, release: 15.0, makeup: 5.0 }
+    let raw = encode_compressor(factory)
+    for i in 0..COMPRESSOR.len() { assert raw[i] == COMPRESSOR[i] }
+    assert compressor_from_amount(100.0).threshold == -30.0
+    assert compressor_from_amount(75.0).amount() == 75.0
+    assert compressor_from_amount(0.0).amount() == 0.0
+}
+
+test "compressor response" {
+    let c = Compressor { threshold: -20.0, ratio: 4.0, knee: 6.0, attack: 1.0, release: 1.0, makeup: 2.0 }
+    assert c.response(-40.0) == -38.0
+    assert c.response(0.0) == -13.0
+    let edges: [f64; 2] = [-23.0, -17.0]
+    for edge in edges { assert near(c.response(edge - 0.000001), c.response(edge + 0.000001), 0.00001) }
+    assert Compressor { knee: 0.0, ..c }.response(-20.0) == -18.0
+    assert Compressor { enabled: false, ..c }.response(0.0) == 0.0
+}
+
+test "mix gains" {
+    assert db_to_mix(0.0) == 8192
+    assert db_to_mix(-60.0) == 0
+    assert db_to_mix(12.0) == MIX_MAX
+    assert mix_to_db(5793) == -3.0
+    assert mix_to_db(0) == -60.0
+    assert meter_to_db(0) == -60.0
+    assert meter_to_db(4095) == 0.0
+}

@@ -1,0 +1,140 @@
+/// The settings the editor knows, and the state of a connected Vocaster One.
+namespace vocaster
+
+/// A change the device can't accept. Nothing was sent.
+@derive(Eq, Show)
+pub struct Rejected { pub message: str }
+
+/// The connection to the device is no longer usable.
+@derive(Eq, Show)
+pub struct DeviceError { pub message: str }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Setting {
+    Gain
+    Mute
+    Phantom
+    AutoGain
+    Enhance
+    PhantomPersist
+    WelcomeDisk
+    AutoGainTarget
+    SpeakerOutput
+    Compressor
+    HighPassOn
+    HighPass
+    EqOn
+    Eq
+    MixerLevels
+    MixerMutes
+    AutoGainResult
+}
+
+pub const SETTINGS: [Setting; 17] = [
+    .Gain, .Mute, .Phantom, .AutoGain, .Enhance, .PhantomPersist, .WelcomeDisk, .AutoGainTarget, .SpeakerOutput,
+    .Compressor, .HighPassOn, .HighPass, .EqOn, .Eq, .MixerLevels, .MixerMutes, .AutoGainResult,
+]
+
+pub struct Spec {
+    /// Name in the device's own memory map, also used in settings files.
+    pub name: str
+    pub count: u64 = 1
+    pub low: i32 = 0
+    pub high: i32 = 1
+    /// Written through the device's parameter buffer, which also stores it.
+    pub buffered: bool = false
+    /// Reports what the device is doing, so it isn't part of a settings file.
+    pub transient: bool = false
+    pub read_only: bool = false
+}
+
+pub fn Setting.spec(s: Setting) -> Spec {
+    match s {
+        .Gain => Spec { name: "preampGainStage", high: 70, buffered: true }
+        .Mute => Spec { name: "inputMutes", buffered: true }
+        .Phantom => Spec { name: "enablePhantomPower", buffered: true }
+        .AutoGain => Spec { name: "autogainInProgress", buffered: true, transient: true }
+        .Enhance => Spec { name: "inputDSP", buffered: true }
+        .PhantomPersist => Spec { name: "enablePhantomPersist" }
+        .WelcomeDisk => Spec { name: "enableMSD" }
+        .AutoGainTarget => Spec { name: "hotTargetNegDBFS", high: 30 }
+        .SpeakerOutput => Spec { name: "directMonitorMainOffset", high: 3 }
+        .Compressor => Spec { name: "compressorParams", count: 7, low: std.i32.MIN, high: std.i32.MAX }
+        .HighPassOn => Spec { name: "preCompFilterEnable" }
+        .HighPass => Spec { name: "preCompFilterCoeffs", count: 10, low: std.i32.MIN, high: std.i32.MAX }
+        .EqOn => Spec { name: "peqEnable" }
+        .Eq => Spec { name: "PEQCoeffs", count: 20, low: std.i32.MIN, high: std.i32.MAX }
+        .MixerLevels => Spec { name: "mixerLevels", count: 8, low: -128, high: 12 }
+        .MixerMutes => Spec { name: "mixerMutes", count: 8 }
+        .AutoGainResult => Spec { name: "autogainExitStatus", high: 5, transient: true, read_only: true }
+    }
+}
+
+/// Whether `s` only remembers fader positions, which mean nothing without the mixes that carry the gains.
+pub fn Setting.is_fader(s: Setting) -> bool { s is .MixerLevels | .MixerMutes }
+
+/// Whether the device may be given `values` for `s`.
+pub fn Setting.accepts(s: Setting, values: [i32]) -> bool {
+    let spec = s.spec()
+    if spec.read_only || values.len() != spec.count { return false }
+    for value in values {
+        if value < spec.low || value > spec.high { return false }
+    }
+    match s {
+        .Compressor => valid_compressor(values)
+        .HighPass | .Eq => stable_sections(values)
+        _ => true
+    }
+}
+
+priv fn valid_compressor(values: [i32]) -> bool {
+    let limits: [(i64, i64); 6] = [(-40, 0), (1, 50), (0, 10), (1, 127), (1, 127), (0, 24)]
+    if values[0] != 0 && values[0] != 1 { return false }
+    for i in 0..limits.len() {
+        let value = values[i + 1].to_i64()
+        if value < limits[i].0 << 24 || value > limits[i].1 << 24 { return false }
+    }
+    true
+}
+
+/// An unstable filter would put a loud runaway tone in the user's ears.
+priv fn stable_sections(values: [i32]) -> bool {
+    let one: i64 = 1 << 28
+    for section in 0..values.len() / 5 {
+        // The device stores feedback coefficients negated.
+        let a1 = -values[section * 5 + 3].to_i64()
+        let a2 = -values[section * 5 + 4].to_i64()
+        if a2.abs() >= one || a1.abs() >= one + a2 { return false }
+    }
+    true
+}
+
+pub const MIX_COUNT: u64 = 6
+pub const MIX_INPUTS: u64 = 8
+
+pub fn valid_mix(gains: [u16]) -> bool {
+    for gain in gains {
+        if gain > vocaster.dsp.MIX_MAX { return false }
+    }
+    true
+}
+
+pub struct State {
+    pub firmware: u32 = 0
+    pub settings: Map<Setting, Vec<i32>> = Map.new()
+    pub mixes: Vec<Vec<u16>> = []
+    /// `.None` if this firmware's routing is unknown.
+    pub mic_only: Option<bool> = .None
+}
+
+pub fn State.values(s: State, key: Setting) -> Vec<i32> {
+    s.settings.lookup(key) ?? Vec.filled<i32>(key.spec().count, 0)
+}
+
+pub fn State.value(s: State, key: Setting) -> i32 { s.values(key)[0] }
+
+pub fn State.is_on(s: State, key: Setting) -> bool { s.value(key) != 0 }
+
+pub fn State.mixer_supported(s: State) -> bool {
+    s.mixes.len() == MIX_COUNT && s.mixes[0].len() == MIX_INPUTS
+}

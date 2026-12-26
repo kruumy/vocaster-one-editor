@@ -1,0 +1,118 @@
+/// Settings files: JSON with the device's own setting names and raw values.
+namespace vocaster
+
+priv const DEVICE_NAME: str = "Vocaster One"
+
+pub struct SettingsFile {
+    pub settings: Map<Setting, Vec<i32>> = Map.new()
+    pub mixes: Vec<Vec<u16>> = []
+    pub mic_only: Option<bool> = .None
+}
+
+priv fn unusable(why: str) -> Rejected {
+    Rejected { message: "That isn't a settings file this Vocaster One can use: $why." }
+}
+
+priv fn setting_named(name: str) -> Option<Setting> {
+    for setting in SETTINGS {
+        let spec = setting.spec()
+        if spec.name == name && !spec.transient { return .Some(setting) }
+    }
+    .None
+}
+
+priv fn integers(list: std.json.Value) -> Option<Vec<i64>> {
+    let numbers: Vec<i64> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(item) {
+        numbers.push(item.as_i64()?)
+        i += 1
+    }
+    if list.is_array() { .Some(numbers) } else { .None }
+}
+
+/// Reads and checks a whole file, so that a bad one changes nothing.
+pub fn SettingsFile.parse(text: str) -> SettingsFile fails { Rejected } {
+    let json = std.json.Value.parse(text) ?? fail unusable("it isn't JSON")
+    let made_for: Option<str> = if json.get_view("device") is .Some(device) { device.as_str() } else { .None }
+    if made_for != .Some(DEVICE_NAME) { fail unusable("it's for something else") }
+    let file = SettingsFile {}
+    let .Some(settings) = json.get_view("settings") else { fail unusable("it has no settings") }
+    let .Object { keys, values } = settings else { fail unusable("it has no settings") }
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        let .Some(setting) = setting_named(name) else { fail unusable("$name is unknown") }
+        let .Some(raw) = integers(values[i]) else { fail unusable("$name isn't a list of integers") }
+        for x in raw {
+            if x != x.to_i32().to_i64() { fail unusable("$name is out of range") }
+        }
+        let converted: Vec<i32> = [x.to_i32() for x in raw]
+        if !setting.accepts(converted) { fail unusable("$name is out of range") }
+        file.settings.insert(setting, converted)
+    }
+    if json.get_view("mixes") is .Some(mixes) {
+        let i: u64 = 0
+        while mixes.at_view(i) is .Some(row) {
+            let .Some(raw) = integers(row) else { fail unusable("a mix isn't a list of integers") }
+            for gain in raw {
+                if gain < 0 || gain > vocaster.dsp.MIX_MAX.to_i64() { fail unusable("a mix is out of range") }
+            }
+            if raw.len() != MIX_INPUTS { fail unusable("a mix has the wrong size") }
+            file.mixes.push([gain.to_u16() for gain in raw])
+            i += 1
+        }
+        if i != MIX_COUNT { fail unusable("it has the wrong number of mixes") }
+    }
+    let levels = file.settings.contains(.MixerLevels)
+    if levels != file.settings.contains(.MixerMutes) || levels == file.mixes.is_empty() {
+        fail unusable("it has only part of the mixer")
+    }
+    file.mic_only = match json.get_view("micOnly") {
+        .None | .Some(.Null) => .None
+        .Some(.Bool { value }) => .Some(value)
+        _ => fail unusable("micOnly is neither true nor false")
+    }
+    file
+}
+
+/// Leaves out the mixer if its layout is unknown.
+pub fn SettingsFile.of(state: State) -> SettingsFile {
+    let mixer = state.mixer_supported()
+    let file = SettingsFile { mixes: if mixer { state.mixes.clone() } else { [] }, mic_only: state.mic_only }
+    for setting in SETTINGS {
+        if !setting.spec().transient && (mixer || !setting.is_fader()) { file.settings.insert(setting, state.values(setting)) }
+    }
+    file
+}
+
+priv fn list<T: std.Show>(xs: Vec<T>) -> str {
+    let items: Vec<str> = ["$x" for x in xs]
+    "[${std.text.join(items, ", ")}]"
+}
+
+pub fn SettingsFile.to_json(file: SettingsFile) -> str {
+    let settings: Vec<str> = []
+    for setting in SETTINGS {
+        if file.settings.get_view(setting) is .Some(values) {
+            settings.push("    \"${setting.spec().name}\": ${list(values)}")
+        }
+    }
+    let rows: Vec<str> = ["    ${list(mix)}" for mix in file.mixes]
+    let mixes = if rows.is_empty() { "" } else { "  \"mixes\": [\n${std.text.join(rows, ",\n")}\n  ],\n" }
+    let mic_only = match file.mic_only { .Some(on) => "$on", .None => "null" }
+    let settings_text = std.text.join(settings, ",\n")
+    """
+    {
+      "device": "$DEVICE_NAME",
+      "settings": {
+    $settings_text
+      },
+    $mixes  "micOnly": $mic_only
+    }
+
+    """
+}
+
+pub fn SettingsFile.turns_on_phantom(file: SettingsFile, state: State) -> bool {
+    (file.settings.lookup(.Phantom) ?? [0]) == [1] && !state.is_on(.Phantom)
+}

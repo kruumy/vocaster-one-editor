@@ -1,0 +1,128 @@
+/// Keeps a window in step with whichever Vocaster One is plugged in.
+namespace vocaster
+
+priv const RETRY_NS: u64 = 1_000_000_000
+/// Flash wears out, so a burst of changes is stored once.
+priv const SAVE_DELAY_NS: u64 = 2_000_000_000
+priv const LAG_NS: u64 = LAG_MS.to_u64() * 1_000_000
+
+pub struct Session {
+    pub edit: Edit = Edit {}
+    pub meters: Vec<u32> = []
+    /// Why there's no connection, or `""` if nothing is plugged in.
+    pub problem: str = ""
+    /// Why the last change was refused.
+    pub refusal: str = ""
+    priv device: Option<Device> = .None
+    priv retry_at: u64 = 0
+    /// When to store what's unsaved.
+    priv save_at: u64 = 0
+    priv read_again_at: Option<u64> = .None
+    /// When the gain that Auto Gain chose is in place.
+    priv settled_at: u64 = 0
+}
+
+/// A Vocaster One that was just opened, and its state.
+pub struct Found { device: Device, state: State }
+
+pub fn Session.new() -> Session { Session {} }
+
+pub fn Session.connected(s: Session) -> bool { s.device.is_some() }
+
+/// Whether the gain is Auto Gain's to set, or still its placeholder.
+pub fn Session.is_auto_gaining(s: Session, now: u64) -> bool { s.edit.state.is_on(.AutoGain) || now < s.settled_at }
+
+/// Whether it's time to `search` for a device.
+pub fn Session.is_searching(s: Session, now: u64) -> bool { !s.connected() && now >= s.retry_at }
+
+/// Opens the Vocaster One, if there is one. An unresponsive one takes a second, so a window does this in the background.
+pub fn Session.search() -> Result<Option<Found>, DeviceError> needs { Usb } { try open_and_read() }
+
+priv fn open_and_read() -> Option<Found> needs { Usb } fails { DeviceError } {
+    let .Some(device) = Device.open()? else { return .None }
+    errdefer device.close()
+    let state = device.read_state()?
+    .Some(Found { device, state })
+}
+
+/// Continues with what `search` found.
+pub fn Session.attach(mut s: Session, move found: Result<Option<Found>, DeviceError>, now: u64) {
+    s.problem = ""
+    s.retry_at = now + RETRY_NS
+    match move found {
+        .Ok(.Some(Found { device, state })) => {
+            s.edit.pending.clear()
+            s.edit.state = state
+            s.read_again_at = .None
+            s.device = .Some(device)
+        }
+        .Ok(.None) => {}
+        .Err(DeviceError { message }) => s.problem = message
+    }
+}
+
+/// Sends changes, picks up news from the hardware, and reads the meters. Call often.
+pub fn Session.tick(mut s: Session, now: u64) needs { Usb, std.sys.Clock } {
+    let .Some(d) = std.mem.take(mut s.device) else { return }
+    try {
+        s.advance(mut d, now)?
+        s.device = .Some(d)
+    } catch {
+        DeviceError { message } => {
+            d.close()
+            s.problem = message
+            s.retry_at = now + RETRY_NS
+        }
+    }
+}
+
+priv fn Session.advance(mut s: Session, mut d: Device, now: u64) needs { Usb, std.sys.Clock } fails { DeviceError } {
+    if s.edit.pending.len() > 0 {
+        s.refusal = ""
+        s.read_again_at = .Some(now + LAG_NS)
+        s.save_at = now + SAVE_DELAY_NS
+        try { s.edit.flush(mut d)? } catch {
+            Rejected { message } => {
+                s.refusal = message
+                s.edit.state = d.read_state()?
+            }
+            _ => ?
+        }
+    }
+    let measuring = s.edit.state.is_on(.AutoGain)
+    if s.read_again_at is .Some(due) {
+        // Until then the device may still show the old values.
+        if now >= due {
+            s.edit.state.settings = d.read_settings()?
+            s.read_again_at = .None
+        }
+    } else if d.poll()? is .Some(settings) {
+        let enhanced = s.edit.state.is_on(.Enhance)
+        s.edit.state.settings = settings
+        if s.edit.state.is_on(.Enhance) != enhanced {
+            s.edit.state.switch_parts()
+            s.read_again_at = .Some(now + LAG_NS)
+        }
+    }
+    if measuring {
+        s.settled_at = now + AUTO_GAIN_SETTLE_MS.to_u64() * 1_000_000
+        s.save_at = s.settled_at
+        s.edit.unsaved = true
+    }
+    if now >= s.save_at { s.edit.save(mut d)? }
+    s.meters = d.read_meters()?
+}
+
+/// Sends and stores what's left. Call once, when the window closes.
+pub fn Session.close(mut s: Session, now: u64) needs { Usb, std.sys.Clock } fails { DeviceError, Rejected } {
+    let .Some(d) = std.mem.take(mut s.device) else { return }
+    let link = d.link
+    defer Usb.close(link)
+    if s.edit.state.is_on(.AutoGain) {
+        // Cancelling brings the old gain back.
+        s.edit.switch(.AutoGain, false)
+    } else if now < s.settled_at {
+        std.sys.Clock.sleep(std.time.nanos(s.settled_at - now))
+    }
+    s.edit.finish(mut d)?
+}

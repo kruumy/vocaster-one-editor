@@ -1,0 +1,48 @@
+namespace vocaster
+
+test "auto-gain waits for the gain it chose" {
+    provide { std.sys.Clock.Test, Usb.Simulated, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["auto-gain"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Gain is 42 dB")
+        assert Simulator.stored_gain() == 42
+    }
+}
+
+test "nothing is stored or exported while Auto Gain runs" {
+    provide { std.sys.Clock.Test, Usb.Simulated, std.sys.MemFs, std.sys.Stdio.Capture } {
+        Simulator.press(.AutoGain, 1)
+        assert run_cli(["set", "ratio", "3"]) == 1
+        assert run_cli(["export", "a.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Auto Gain is running")
+        assert run_cli(["get", "gain"]) == 0
+        assert Simulator.saves() == 0
+    }
+}
+
+test "the parts of Enhance need Enhance" {
+    provide { std.sys.Clock.Test, Usb.Simulated, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["set", "enhance", "off"]) == 0
+        assert run_cli(["set", "compression", "50"]) == 1
+        assert run_cli(["set", "rumble-cut", "80"]) == 1
+        assert run_cli(["set", "eq", "off"]) == 0
+        assert run_cli(["set", "enhance", "on"]) == 0
+        assert run_cli(["set", "compression", "50"]) == 0
+    }
+}
+
+test "mixer levels are whole decibels" {
+    provide { std.sys.Clock.Test, Usb.Simulated, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["mix", "aux", "-59.7"]) == 0
+        assert Simulator.mixes()[0][1] == 0
+        assert run_cli(["mix", "aux", "6.04"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("mix takes -60 to 6, not 6.04")
+    }
+}
+
+test "exports import again" {
+    provide { std.sys.Clock.Test, Usb.Simulated, std.sys.MemFs, std.sys.Stdio.Capture } {
+        Simulator.resize_mixes(9)
+        assert run_cli(["export", "a.json"]) == 0
+        assert run_cli(["import", "a.json"]) == 0
+    }
+}

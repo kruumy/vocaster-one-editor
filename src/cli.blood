@@ -1,0 +1,292 @@
+/// The command line. Without arguments the program opens its window instead.
+namespace vocaster
+
+@derive(Copy, Eq, cli.Value)
+pub enum BandShape { Peak, Shelf }
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vocaster",
+    about: "Unofficial editor for the Focusrite Vocaster One. Run it without arguments to open the window.",
+    version: "1.0.0",
+    after_help: "Changes apply at once and are stored on the device. Close Vocaster Hub first: only one program can use the device.",
+)
+pub enum Command {
+    /// Show every setting
+    Status {
+        @cli.Command(help: "Print a settings file instead")
+        json: bool
+    }
+    /// Print one setting
+    Get {
+        @cli.Command(positional: true, help: "A name from `vocaster status`")
+        name: str
+    }
+    /// Change one setting, such as `set gain 45` or `set mute on`
+    Set {
+        @cli.Command(positional: true, help: "A name from `vocaster status`")
+        name: str
+        @cli.Command(positional: true, help: "A number, on or off", allow_hyphen_values: true)
+        value: str
+    }
+    /// Set a mixer channel, such as `mix aux -12` or `mix aux mute`
+    Mix {
+        @cli.Command(positional: true, help: "mic, aux, loopback1, loopback2 or show-mix")
+        channel: str
+        @cli.Command(positional: true, help: "-60 (off) to 6 dB, mute or unmute", allow_hyphen_values: true)
+        level: str
+    }
+    /// Change one EQ band
+    Band {
+        @cli.Command(positional: true, help: "1, 2 or 3")
+        number: u64
+        @cli.Command(help: "peak, or shelf for a high shelf")
+        shape: Option<BandShape>
+        @cli.Command(help: "40 to 16000 Hz")
+        freq: Option<f64>
+        @cli.Command(help: "-12 to 12 dB", allow_hyphen_values: true)
+        gain: Option<f64>
+        @cli.Command(help: "0.3 to 6")
+        q: Option<f64>
+    }
+    /// Apply a voice preset: clean, warm, bright or radio
+    Preset {
+        @cli.Command(positional: true, help: "clean, warm, bright or radio")
+        name: str
+    }
+    /// Set the gain while you speak for 10 seconds
+    AutoGain {}
+    /// Show input levels
+    Meters {
+        @cli.Command(help: "Keep going until Ctrl+C")
+        watch: bool
+    }
+    /// Save every setting to a file
+    Export {
+        @cli.Command(positional: true, help: "File to write")
+        path: str
+    }
+    /// Apply a settings file
+    Import {
+        @cli.Command(positional: true, help: "File to read")
+        path: str
+        @cli.Command(help: "Let the file turn on 48V phantom power", long: "allow-48v")
+        allow_phantom: bool
+    }
+    /// Replace every setting with the defaults
+    Reset {
+        @cli.Command(help: "Confirm that the current settings will be lost")
+        yes: bool
+    }
+}
+
+priv const POLL: i64 = 50
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn channel_id(c: Channel) -> str {
+    match c {
+        .Mic => "mic"
+        .Aux => "aux"
+        .Loopback1 => "loopback1"
+        .Loopback2 => "loopback2"
+        .ShowMix => "show-mix"
+    }
+}
+
+priv fn channel_named(name: str) -> Channel fails { Rejected } {
+    for c in CHANNELS {
+        if channel_id(c) == name { return c }
+    }
+    fail Rejected { message: "No channel is called \"$name\". There are: mic, aux, loopback1, loopback2, show-mix" }
+}
+
+priv fn preset_named(name: str) -> vocaster.dsp.Preset fails { Rejected } {
+    match name {
+        "clean" => .Clean
+        "warm" => .Warm
+        "bright" => .Bright
+        "radio" => .Radio
+        _ => fail Rejected { message: "No preset is called \"$name\". There are: clean, warm, bright, radio" }
+    }
+}
+
+pub fn Strip.text(s: Strip) -> str {
+    let level = if s.level <= vocaster.dsp.MIN_DB { "off" } else { "${short(s.level)} dB" }
+    if s.muted { "muted ($level)" } else { level }
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    "$text${" ".repeat(if text.len() < width { width - text.len() } else { 1 })}"
+}
+
+priv fn band_text(band: vocaster.dsp.Band) -> str {
+    let shape = if band.shape is .Peak { "peak" } else { "shelf" }
+    "$shape, ${band.freq.round().to_i64()} Hz, ${short(band.gain)} dB, Q ${std.text.fmt_f64_fixed(band.q, 2)}"
+}
+
+pub fn State.report(s: State) -> str {
+    let lines: Vec<str> = ["Vocaster One, firmware ${s.firmware}", ""]
+    for k in KNOBS { lines.push("${pad(k.label().name, 18)}${s.knob_text(k)}") }
+    lines.push("")
+    let bands = s.bands()
+    for i in 0..bands.len() { lines.push("${pad("band ${i + 1}", 18)}${band_text(bands[i])}") }
+    if s.mixer_supported() {
+        lines.push("")
+        for c in CHANNELS { lines.push("${pad("mix ${channel_id(c)}", 18)}${s.strip(c).text()}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn check_range(name: str, x: f64, low: f64, high: f64) fails { Rejected } {
+    if !(x >= low && x <= high) {
+        fail Rejected { message: "$name takes ${short(low)} to ${short(high)}, not ${if x == x.round() { short(x) } else { "$x" }}" }
+    }
+}
+
+/// Makes the change a command asks for, without sending it.
+pub fn Edit.apply(mut e: Edit, command: Command) fails { Rejected } {
+    match command {
+        .Set { name, value } => {
+            let k = knob_named(name)?
+            let x = k.parse(value)?
+            if k.is_part_of_enhance() && x != 0.0 && !e.state.is_on(.Enhance) {
+                fail Rejected { message: "$name is part of Enhance. Turn that on first: set enhance on" }
+            }
+            e.set_knob(k, x)
+        }
+        .Mix { channel, level } => {
+            let c = channel_named(channel)?
+            if !e.state.mixer_supported() { fail Rejected { message: "This firmware's mixer layout is unknown" } }
+            let strip = e.state.strip(c)
+            match level {
+                "mute" => strip.muted = true
+                "unmute" => strip.muted = false
+                "off" => strip.level = vocaster.dsp.MIN_DB
+                _ => {
+                    let db = std.num.parse_f64(level) ?? fail Rejected {
+                        message: "mix takes -60 to 6, off, mute or unmute, not \"$level\""
+                    }
+                    check_range("mix", db, vocaster.dsp.MIN_DB, MAX_LEVEL)?
+                    strip.level = db
+                }
+            }
+            e.set_strip(c, strip)
+        }
+        .Band { number, shape, freq, gain, q } => {
+            check_range("band", number.to_f64(), 1.0, 3.0)?
+            let bands = e.state.bands()
+            let band = bands[number - 1]
+            if shape is .Some(s) { band.shape = if s is .Peak { .Peak } else { .Shelf } }
+            if freq is .Some(x) {
+                check_range("--freq", x, 40.0, 16000.0)?
+                band.freq = x
+            }
+            if gain is .Some(x) {
+                check_range("--gain", x, -12.0, 12.0)?
+                band.gain = x
+            }
+            if q is .Some(x) {
+                check_range("--q", x, 0.3, 6.0)?
+                band.q = x
+            }
+            bands[number - 1] = band
+            e.set_bands(bands)
+        }
+        .Preset { name } => e.apply_preset(preset_named(name)?)
+        .Reset { yes } => {
+            if !yes {
+                fail Rejected { message: "This replaces every setting. Export first if you want to keep them, then add --yes" }
+            }
+            e.load(SettingsFile.parse(DEFAULTS)?)
+        }
+        _ => {}
+    }
+}
+
+priv fn meter_line(levels: [u32]) -> str {
+    let parts: Vec<str> = []
+    for c in CHANNELS {
+        let loudest: u32 = 0
+        for meter in c.wiring().meters { loudest = std.num.max(loudest, levels[meter]) }
+        let db = vocaster.dsp.meter_to_db(loudest)
+        let reading = if db <= vocaster.dsp.MIN_DB { "-inf" } else { "${db.round().to_i64()}" }
+        parts.push(pad("${channel_id(c)} $reading", 16))
+    }
+    std.text.join(parts, "")
+}
+
+priv fn run_auto_gain(mut d: Device) -> bool
+    needs { Usb, std.sys.Clock, std.sys.Stdio } fails { DeviceError, Rejected, std.sys.IoError } {
+    let _ = d.write_setting(.AutoGain, [1])?
+    std.sys.Clock.sleep(std.time.millis(LAG_MS))
+    if !d.read_state()?.is_on(.AutoGain) { fail Rejected { message: "Auto Gain didn't start" } }
+    say("Speak at your normal volume for 10 seconds...")?
+    while d.read_state()?.is_on(.AutoGain) { std.sys.Clock.sleep(std.time.millis(POLL)) }
+    std.sys.Clock.sleep(std.time.millis(AUTO_GAIN_SETTLE_MS))
+    let state = d.read_state()?
+    d.save()?
+    say(state.auto_gain_result())?
+    say("Gain is ${state.knob_text(.Gain)}")?
+    state.value(.AutoGainResult) is 0 | 3 | 4
+}
+
+/// Runs `command` on the connected device. Returns whether it worked.
+pub fn run_command(command: Command) -> bool
+    needs { Usb, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { DeviceError, Rejected, std.sys.IoError, std.Malformed } {
+    // Read before opening the device, so that a bad file fails first.
+    let file: Option<SettingsFile> = match command {
+        .Import { path, .. } => .Some(SettingsFile.parse(std.sys.Fs.read_text(path)?)?)
+        _ => .None
+    }
+    let .Some(d) = Device.open()? else { fail DeviceError { message: "No Vocaster One is connected" } }
+    let link = d.link
+    defer Usb.close(link)
+    let e = Edit { state: d.read_state()? }
+    if !(command is .Status { .. } | .Get { .. } | .Meters { .. }) { e.state.check_gain_is_settled()? }
+    match command {
+        .Status { json } => {
+            say(if json { SettingsFile.of(e.state).to_json().trim() } else { e.state.report() })?
+        }
+        .Get { name } => say(e.state.knob_text(knob_named(name)?))?
+        .Export { path } => std.sys.write_text(path, SettingsFile.of(e.state).to_json())?
+        .Meters { watch } => {
+            say(meter_line(d.read_meters()?))?
+            while watch {
+                std.sys.Clock.sleep(std.time.millis(POLL))
+                std.sys.Stdio.write_out("\r${meter_line(d.read_meters()?)}")?
+            }
+        }
+        .AutoGain => return run_auto_gain(mut d)?
+        .Import { allow_phantom, .. } => {
+            let .Some(settings) = file else { return false }
+            if settings.turns_on_phantom(e.state) && !allow_phantom {
+                fail Rejected {
+                    message: "This file turns on 48V phantom power, which can damage some ribbon microphones. Add --allow-48v to import it"
+                }
+            }
+            e.load(settings)
+        }
+        _ => e.apply(command)?
+    }
+    e.finish(mut d)?
+    true
+}
+
+/// Parses and runs a command line, and returns the exit status.
+pub fn run_cli(args: Vec<str>) -> u8 needs { Usb, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let command = cli.parse<Command>(args) catch { u => return cli.report(u) }
+    try {
+        if run_command(command)? { 0 } else { 1 }
+    } catch {
+        DeviceError { message } | Rejected { message } => complain(message)
+        std.sys.IoError { kind, path } => if kind is .BrokenPipe { 0 } else { complain("$path: $kind") }
+        std.Malformed { .. } => complain("That file isn't text")
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vocaster: $message")
+    1
+}

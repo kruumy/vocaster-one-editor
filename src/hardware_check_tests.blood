@@ -1,0 +1,20 @@
+namespace vocaster.hardware_check
+
+test "passes on the simulator and restores it" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated, std.sys.Stdio.Capture } {
+        let before = vocaster.Simulator.mixes()
+        let passed = check_device()?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(" 0 failed")
+        assert passed
+        assert vocaster.Simulator.mixes() == before
+    }
+}
+
+test "leaves a mixer it doesn't know alone" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated, std.sys.Stdio.Capture } {
+        vocaster.Simulator.resize_mixes(9)
+        let before = vocaster.Simulator.mixes()
+        assert check_device()?
+        assert vocaster.Simulator.mixes() == before
+    }
+}

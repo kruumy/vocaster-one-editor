@@ -1,0 +1,149 @@
+namespace vocaster.gui
+
+priv const PLOT: Plot = Plot { w: 700.0, h: 200.0 }
+
+priv fn opened() -> App needs { vocaster.Usb, std.sys.Clock } {
+    let app = App {}
+    app.session.attach(vocaster.Session.search(), 0)
+    app.update(.Tick, 0)
+    app
+}
+
+test "graph coordinates invert" {
+    let freqs: [f64; 3] = [40.0, 1000.0, 16000.0]
+    for freq in freqs { assert (PLOT.freq(PLOT.x(freq)) - freq).abs() < 0.001 }
+    assert (PLOT.gain(PLOT.y(-7.5)) + 7.5).abs() < 0.001
+}
+
+test "phantom power and reset need a yes" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        app.update(.Set { knob: .Phantom, value: 1.0 }, 1)
+        assert app.question == .Some(.Phantom)
+        app.update(.Tick, 2)
+        assert vocaster.Simulator.stored(.Phantom) == [0]
+        app.update(.Answer(false), 3)
+        app.update(.Tick, 4)
+        assert vocaster.Simulator.stored(.Phantom) == [0]
+        app.update(.Set { knob: .Phantom, value: 1.0 }, 5)
+        app.update(.Answer(true), 6)
+        app.update(.Tick, 7)
+        assert vocaster.Simulator.stored(.Phantom) == [1]
+        assert app.question.is_none()
+
+        app.update(.Set { knob: .Gain, value: 60.0 }, 8)
+        app.update(.Ask(.Reset), 9)
+        app.update(.Answer(true), 10)
+        app.update(.Tick, 11)
+        assert vocaster.Simulator.stored(.Gain) == [35]
+        assert vocaster.Simulator.stored(.Phantom) == [0]
+    }
+}
+
+test "dragging the knob follows from where it was grabbed" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        app.update(.GainDrag { grabbed: true, up: 0.0 }, 1)
+        app.update(.GainDrag { grabbed: false, up: 30.0 }, 2)
+        app.update(.Tick, 3)
+        assert vocaster.Simulator.stored(.Gain) == [45]
+        app.update(.GainDrag { grabbed: false, up: -900.0 }, 4)
+        app.update(.Tick, 5)
+        assert vocaster.Simulator.stored(.Gain) == [0]
+    }
+}
+
+test "dragging on the graph moves the nearest band" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        let y = PLOT.y(5.0)
+        app.update(.EqDrag { grabbed: true, x: PLOT.x(1900.0), y: PLOT.y(1.0), plot: PLOT }, 1)
+        app.update(.EqDrag { grabbed: false, x: PLOT.x(200.0), y, plot: PLOT }, 2)
+        assert app.bands[1].freq == 200.0
+        assert app.bands[1].gain == 5.0
+        app.update(.Tick, 3)
+        app.update(.Tick, 4)
+        assert app.bands[1].freq == 200.0
+        assert app.session.edit.state.bands()[1].gain.round() == 5.0
+    }
+}
+
+test "half-typed numbers stay, and only usable ones are sent" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        app.update(.Type { band: 0, field: .Freq, text: "3" }, 1)
+        assert app.field_text(0, .Freq) == "3"
+        assert app.bands[0].freq > 100.0
+        app.update(.Tick, 2)
+        app.update(.Type { band: 0, field: .Freq, text: "300" }, 3)
+        assert app.bands[0].freq == 300.0
+        app.update(.Type { band: 0, field: .Freq, text: "300x" }, 4)
+        app.update(.TypeDone, 5)
+        assert app.field_text(0, .Freq) == "300"
+        app.update(.Type { band: 0, field: .Q, text: "1.67" }, 6)
+        app.update(.TypeDone, 7)
+        assert app.field_text(0, .Q) == "1.67"
+    }
+}
+
+test "auto gain keeps the gain to itself" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        app.update(.AutoGain, 1)
+        app.update(.Set { knob: .Gain, value: 3.0 }, 2)
+        app.update(.GainDrag { grabbed: true, up: 0.0 }, 3)
+        app.update(.GainDrag { grabbed: false, up: 60.0 }, 4)
+        app.update(.Tick, 5)
+        assert vocaster.Simulator.stored(.Gain) == [9]
+        assert app.auto_gain_seen
+
+        app.update(.Ask(.Reset), 6)
+        assert app.question.is_none()
+        app.update(.AutoGain, 7)
+        app.update(.Tick, 3_000_000_000)
+        assert vocaster.Simulator.stored(.Gain) == [35]
+        app.update(.GainDrag { grabbed: false, up: 63.0 }, 3_000_000_001) // still the refused grab
+        app.update(.Tick, 3_000_000_002)
+        assert vocaster.Simulator.stored(.Gain) == [35]
+    }
+}
+
+test "a question goes away with the device" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        app.update(.Ask(.Reset), 1)
+        assert app.question == .Some(.Reset)
+        vocaster.Simulator.plug(false)
+        app.update(.Tick, 2)
+        assert !app.session.connected()
+        assert app.question.is_none()
+    }
+}
+
+test "meters fall smoothly, and the peak holds" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        let app = opened()
+        for i in 0..40 { app.update(.Tick, i) }
+        let loud = app.levels[0]
+        let held = app.peak.level
+        assert loud > -40.0 && held >= loud
+        vocaster.Simulator.press(.Mute, 1)
+        app.update(.Tick, 100_000_000)
+        assert app.levels[0] < loud - 5.0 && app.levels[0] > loud - 7.0
+        assert app.peak.level == held
+        app.update(.Tick, 3_000_000_000)
+        assert app.levels[0] == vocaster.dsp.MIN_DB
+        assert app.peak.level == vocaster.dsp.MIN_DB
+    }
+}
+
+test "nothing happens without a device" {
+    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+        vocaster.Simulator.plug(false)
+        let app = opened()
+        app.update(.Preset(.Radio), 1)
+        app.update(.AutoGain, 2)
+        assert app.session.edit.pending.is_empty()
+        assert !app.session.connected()
+    }
+}

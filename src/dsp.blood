@@ -1,0 +1,268 @@
+/// Conversions between the Vocaster's fixed-point DSP values and musical units.
+namespace vocaster.dsp
+
+priv const SAMPLE_RATE: f64 = 48000.0
+priv const PI: f64 = 3.141592653589793
+priv const Q24: f64 = 16777216.0
+priv const Q28: f64 = 268435456.0
+priv const MIX_UNITY: f64 = 8192.0
+/// +12 dB, rounded down.
+pub const MIX_MAX: u16 = 32612
+/// The two Qs of a 4th-order Butterworth filter.
+priv const BUTTERWORTH: [f64; 2] = [0.5412, 1.3066]
+/// At 0 dB a shelf and a peak have the same coefficients, so a shelf keeps an inaudible gain to stay recognisable.
+priv const FLAT_SHELF_GAIN: f64 = 0.001
+
+pub const MIN_DB: f64 = -60.0
+pub const BANDS: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Peak, Shelf }
+
+@derive(Copy, Eq, Show)
+pub struct Band {
+    pub shape: Shape = .Peak
+    pub freq: f64
+    pub q: f64
+    pub gain: f64
+}
+
+/// A second-order section with a0 = 1.
+@derive(Copy)
+priv struct Section { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+priv fn section(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Section {
+    Section { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+priv fn db_to_gain(db: f64) -> f64 { (10.0f64).pow(db / 20.0) }
+
+priv fn gain_to_db(gain: f64) -> f64 { 20.0 * gain.log10() }
+
+priv fn omega(freq: f64) -> f64 { 2.0 * PI * freq / SAMPLE_RATE }
+
+priv fn frequency(omega: f64) -> f64 { omega * SAMPLE_RATE / (2.0 * PI) }
+
+priv fn encode_section(s: Section, mut out: Vec<i32>) {
+    // The device stores feedback coefficients negated.
+    for x in [s.b0, s.b1, s.b2, -s.a1, -s.a2] { out.push((x * Q28).round().to_i32()) }
+}
+
+priv fn decode_section(raw: [i32], index: u64) -> Section {
+    let at = index * 5
+    Section {
+        b0: raw[at].to_f64() / Q28
+        b1: raw[at + 1].to_f64() / Q28
+        b2: raw[at + 2].to_f64() / Q28
+        a1: -raw[at + 3].to_f64() / Q28
+        a2: -raw[at + 4].to_f64() / Q28
+    }
+}
+
+priv fn band_section(band: Band) -> Section {
+    let db = if band.shape is .Shelf && band.gain == 0.0 { FLAT_SHELF_GAIN } else { band.gain }
+    let a = (10.0f64).pow(db / 40.0)
+    let cos = omega(band.freq).cos()
+    let alpha = omega(band.freq).sin() / (2.0 * band.q)
+    match band.shape {
+        .Peak => section(
+            1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a,
+            1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a,
+        )
+        .Shelf => {
+            let s = 2.0 * a.sqrt() * alpha
+            section(
+                a * (a + 1.0 + (a - 1.0) * cos + s),
+                -2.0 * a * (a - 1.0 + (a + 1.0) * cos),
+                a * (a + 1.0 + (a - 1.0) * cos - s),
+                a + 1.0 - (a - 1.0) * cos + s,
+                2.0 * (a - 1.0 - (a + 1.0) * cos),
+                a + 1.0 - (a - 1.0) * cos - s,
+            )
+        }
+    }
+}
+
+priv fn section_band(s: Section) -> Band {
+    if (s.b1 - s.a1).abs() < 0.000001 {
+        let below = (1.0 - s.a2) / (1.0 + s.a2) // alpha / a
+        let above = s.b0 * (1.0 + below) - 1.0 // alpha * a
+        let w = (-s.a1 * (1.0 + below) / 2.0).acos()
+        return Band {
+            freq: frequency(w)
+            q: w.sin() / (2.0 * (above * below).sqrt())
+            gain: 40.0 * (above / below).sqrt().log10()
+        }
+    }
+    let a = ((s.b0 - s.b1 + s.b2) / (1.0 - s.a1 + s.a2)).sqrt() // gain at Nyquist
+    let t = s.a1 / (1.0 + s.a2)
+    let cos = (a - 1.0 - t * (a + 1.0)) / (a + 1.0 - t * (a - 1.0))
+    let alpha = (a + 1.0 - (a - 1.0) * cos) * (1.0 - s.a2) / (1.0 + s.a2) / (2.0 * a.sqrt())
+    let w = cos.acos()
+    Band { shape: .Shelf, freq: frequency(w), q: w.sin() / (2.0 * alpha), gain: 40.0 * a.log10() }
+}
+
+pub fn encode_bands(bands: [Band]) -> Vec<i32> {
+    let raw: Vec<i32> = []
+    for band in bands { encode_section(band_section(band), mut raw) }
+    for _ in 0..5 { raw.push(0) } // the fourth section is unused
+    raw
+}
+
+pub fn decode_bands(raw: [i32]) -> Vec<Band> {
+    let bands: Vec<Band> = []
+    for i in 0..BANDS { bands.push(section_band(decode_section(raw, i))) }
+    bands
+}
+
+pub fn encode_high_pass(freq: f64) -> Vec<i32> {
+    let raw: Vec<i32> = []
+    let cos = omega(freq).cos()
+    for q in BUTTERWORTH {
+        let alpha = omega(freq).sin() / (2.0 * q)
+        let b = (1.0 + cos) / 2.0
+        encode_section(section(b, -2.0 * b, b, 1.0 + alpha, -2.0 * cos, 1.0 - alpha), mut raw)
+    }
+    raw
+}
+
+pub fn decode_high_pass(raw: [i32]) -> f64 {
+    let s = decode_section(raw, 0)
+    frequency((-s.a1 / (1.0 + s.a2)).acos())
+}
+
+priv fn power(c0: f64, c1: f64, c2: f64, w: f64) -> f64 {
+    let re = c0 + c1 * w.cos() + c2 * (2.0 * w).cos()
+    let im = c1 * w.sin() + c2 * (2.0 * w).sin()
+    re * re + im * im
+}
+
+/// Gain of `band` at `freq`, in dB.
+pub fn band_response(band: Band, freq: f64) -> f64 {
+    let s = band_section(band)
+    let w = omega(freq)
+    10.0 * (power(s.b0, s.b1, s.b2, w) / power(1.0, s.a1, s.a2, w)).log10()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Compressor {
+    pub enabled: bool = true
+    pub threshold: f64
+    pub ratio: f64
+    pub knee: f64
+    pub attack: f64
+    pub release: f64
+    pub makeup: f64
+}
+
+pub fn encode_compressor(c: Compressor) -> Vec<i32> {
+    let raw: Vec<i32> = [if c.enabled { 1 } else { 0 }]
+    for x in [c.threshold, c.ratio, c.knee, c.attack, c.release, c.makeup] { raw.push((x * Q24).round().to_i32()) }
+    raw
+}
+
+pub fn decode_compressor(raw: [i32]) -> Compressor {
+    Compressor {
+        enabled: raw[0] == 1
+        threshold: raw[1].to_f64() / Q24
+        ratio: raw[2].to_f64() / Q24
+        knee: raw[3].to_f64() / Q24
+        attack: raw[4].to_f64() / Q24
+        release: raw[5].to_f64() / Q24
+        makeup: raw[6].to_f64() / Q24
+    }
+}
+
+priv const THRESHOLD_PER_PERCENT: f64 = -0.3
+
+/// Vocaster Hub's one-knob compression, 0 to 100%.
+pub fn compressor_from_amount(percent: f64) -> Compressor {
+    Compressor {
+        enabled: percent > 0.0
+        threshold: THRESHOLD_PER_PERCENT * percent
+        ratio: 4.0
+        knee: 3.0
+        attack: 10.0
+        release: 30.0
+        makeup: 0.05 * percent
+    }
+}
+
+pub fn Compressor.amount(c: Compressor) -> f64 {
+    if c.enabled { std.num.clamp(c.threshold / THRESHOLD_PER_PERCENT, 0.0, 100.0).round() } else { 0.0 }
+}
+
+/// Output level for a steady input level, both in dB.
+pub fn Compressor.response(c: Compressor, level: f64) -> f64 {
+    if !c.enabled { return level }
+    let over = level - c.threshold
+    if 2.0 * over <= -c.knee { return level + c.makeup }
+    if 2.0 * over < c.knee {
+        let into = over + c.knee / 2.0
+        return level + (1.0 / c.ratio - 1.0) * into * into / (2.0 * c.knee) + c.makeup
+    }
+    c.threshold + over / c.ratio + c.makeup
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset { Clean, Warm, Bright, Radio }
+
+pub const PRESETS: [Preset; 4] = [.Clean, .Warm, .Bright, .Radio]
+
+pub struct Voice {
+    pub name: str
+    pub high_pass: f64 = 80.0
+    pub amount: f64 = 75.0
+    pub bands: Vec<Band>
+}
+
+/// Values recovered from Vocaster Hub.
+pub fn Preset.voice(p: Preset) -> Voice {
+    match p {
+        .Clean => Voice {
+            name: "Clean"
+            bands: [
+                Band { freq: 135.0, q: 0.6, gain: -2.0 }
+                Band { freq: 2000.0, q: 0.6, gain: 2.0 }
+                Band { freq: 7000.0, q: 1.2, gain: 2.0 }
+            ]
+        }
+        .Warm => Voice {
+            name: "Warm"
+            bands: [
+                Band { freq: 135.0, q: 0.8, gain: -1.0 }
+                Band { freq: 450.0, q: 0.7, gain: 2.5 }
+                Band { freq: 2500.0, q: 0.5, gain: -1.0 }
+            ]
+        }
+        .Bright => Voice {
+            name: "Bright"
+            bands: [
+                Band { freq: 500.0, q: 0.6, gain: -2.0 }
+                Band { freq: 2000.0, q: 0.6, gain: 3.0 }
+                Band { freq: 11000.0, q: 1.0, gain: 3.0 }
+            ]
+        }
+        .Radio => Voice {
+            name: "Radio"
+            high_pass: 60.0
+            bands: [
+                Band { freq: 100.0, q: 1.0, gain: 2.5 }
+                Band { freq: 1000.0, q: 1.5, gain: -1.5 }
+                Band { shape: .Shelf, freq: 6000.0, q: 1.15, gain: 1.5 }
+            ]
+        }
+    }
+}
+
+pub fn db_to_mix(db: f64) -> u16 {
+    if db <= MIN_DB { 0 } else { std.num.min((MIX_UNITY * db_to_gain(db)).round(), MIX_MAX.to_f64()).to_u16() }
+}
+
+pub fn mix_to_db(gain: u16) -> f64 {
+    if gain == 0 { MIN_DB } else { std.num.clamp(gain_to_db(gain.to_f64() / MIX_UNITY).round(), MIN_DB, 12.0) }
+}
+
+pub fn meter_to_db(level: u32) -> f64 {
+    if level == 0 { MIN_DB } else { std.num.clamp(gain_to_db(level.to_f64() / 4095.0), MIN_DB, 0.0) }
+}

@@ -1,0 +1,66 @@
+/// Opens the window and runs it until it's closed.
+namespace vocaster.gui
+
+priv const TICK_MS: i64 = 33
+
+/// Handles what happened since the last turn and draws. Returns `false` once the window is closed.
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool
+    needs { vocaster.Usb, ui.WindowHost, std.sys.Clock } {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1240.0, 878.0), min: .Some(ui.app.Size.new(600.0, 480.0)) }
+    }
+    r.next(
+        mut app,
+        { _, mut sh =>
+            sh.window_with(ui.app.MAIN, "Vocaster One (unofficial editor)", spec)
+            sh.every("tick", std.time.millis(TICK_MS), .Tick)
+        },
+        { _, app, mut v => app.draw(mut v) },
+        { mut app, move msg, mut _cmds => app.update(move msg, std.sys.Clock.now()) },
+    )
+}
+
+/// Takes over a search's result, if there is one yet.
+priv fn App.take(mut app: App, found: std.sync.Channel<Result<Option<vocaster.Found>, vocaster.DeviceError>>) -> bool
+    needs { std.sys.Clock } {
+    let .Some(result) = (found.try_recv()).ok() else { return false }
+    app.session.attach(move result, std.sys.Clock.now())
+    app.starting = false
+    true
+}
+
+/// Returns what went wrong, if anything, once the window is closed.
+pub fn run() -> Option<str> needs { vocaster.Usb, ui.WindowHost, std.sys.Clock, std.tasks.Tasks } {
+    let app = App { starting: true }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // Connecting can take a second or more, so it never holds up the window.
+    let wanted = std.sync.Channel.new<()>(1)
+    let found = std.sync.Channel.new<Result<Option<vocaster.Found>, vocaster.DeviceError>>(1)
+    scope {
+        let searcher = fork {
+            while (try wanted.recv()).ok().is_some() { let _ = found.send(vocaster.Session.search()) }
+        }
+        let searching = false
+        loop {
+            if !searching && app.session.is_searching(std.sys.Clock.now()) { searching = wanted.try_send(()).is_ok() }
+            if !turn(mut r, mut app) { break }
+            if app.take(found) {
+                searching = false
+                r.invalidate_all()
+            }
+        }
+        wanted.close()
+        std.tasks.Task.join_ok(move searcher)
+        // A device found as the window closed still has to be closed too.
+        let _ = app.take(found)
+    }
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move found)
+    try { app.session.close(std.sys.Clock.now())? } catch {
+        vocaster.DeviceError { message } | vocaster.Rejected { message } => {
+            return .Some("The last changes may not be stored: $message")
+        }
+    }
+    if r.open_error_count() > 0 { .Some("Windows couldn't open the window") } else { .None }
+}

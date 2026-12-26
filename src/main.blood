@@ -1,0 +1,12 @@
+namespace vocaster
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { Foreign, Usb.Live, ui.WindowHost, std.tasks.PoolTasks } {
+        if !args.is_empty() { return run_cli(args) }
+        drop_own_console()
+        let .Some(problem) = vocaster.gui.run() else { return 0 }
+        show_error(problem)
+        1
+    }
+}

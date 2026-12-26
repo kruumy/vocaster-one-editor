@@ -1,0 +1,19 @@
+Package {
+    name: "vocaster"
+    version: "1.0.0"
+    entry: "vocaster.main"
+    src: "src"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CM_Get_Device_ID_List_SizeW", "CM_Get_Device_ID_ListW", "CM_Locate_DevNodeW", "CM_Get_DevNode_PropertyW"
+            "CreateFileW", "CloseHandle", "GetLastError", "GetConsoleProcessList", "FreeConsole"
+            "WinUsb_Initialize", "WinUsb_Free", "WinUsb_SetPipePolicy", "WinUsb_ReadPipe", "WinUsb_ControlTransfer"
+            "MessageBoxW"
+        ]
+        windows: Link { libs: ["cfgmgr32", "kernel32", "winusb", "user32"] }
+    }
+}

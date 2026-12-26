@@ -1,0 +1,233 @@
+/// The window's state, and what each action does to it.
+namespace vocaster.gui
+
+@derive(Copy, Eq, Show)
+pub enum BandField { Freq, Gain, Q }
+
+@derive(Copy, Eq, Show)
+pub enum Question { Phantom, Reset }
+
+pub enum Msg {
+    Tick
+    Set { knob: vocaster.Knob, value: f64 }
+    Level { channel: vocaster.Channel, level: f64 }
+    MuteChannel(vocaster.Channel)
+    Preset(vocaster.dsp.Preset)
+    AutoGain
+    /// The gain knob was dragged `up` points from where it was grabbed.
+    GainDrag { grabbed: bool, up: f64 }
+    /// The pointer is at (x, y) on the EQ graph.
+    EqDrag { grabbed: bool, x: f64, y: f64, plot: Plot }
+    Shape { band: u64, shape: vocaster.dsp.Shape }
+    Type { band: u64, field: BandField, text: str }
+    TypeDone
+    Ask(Question)
+    Answer(bool)
+}
+
+/// A number being typed, kept as text so that half-typed ones survive.
+pub struct Draft { pub band: u64, pub field: BandField, pub text: str }
+
+@derive(Copy)
+pub struct Peak { pub level: f64 = -60.0, pub until: u64 = 0 }
+
+pub struct App {
+    /// The first connection is still being made.
+    pub starting: bool = false
+    pub session: vocaster.Session = vocaster.Session.new()
+    /// Decoded once per change from outside, so that dragging doesn't accumulate rounding.
+    pub bands: Vec<vocaster.dsp.Band> = []
+    pub draft: Option<Draft> = .None
+    pub question: Option<Question> = .None
+    pub auto_gain_seen: bool = false
+    /// What each meter shows, in dB. It rises at once and falls smoothly.
+    pub levels: Vec<f64> = Vec.filled<f64>(vocaster.METER_COUNT, vocaster.dsp.MIN_DB)
+    /// The microphone's highest recent level, held long enough to read.
+    pub peak: Peak = Peak {}
+    priv ticked_at: u64 = 0
+    priv decoded: Vec<i32> = []
+    /// `.None` if the gain knob was grabbed while Auto Gain had it.
+    priv gain_at_grab: Option<f64> = .None
+    priv held_band: u64 = 0
+}
+
+priv const PEAK_HOLD_NS: u64 = 1_500_000_000
+priv const FALL_DB_PER_S: f64 = 60.0
+/// How far the pointer moves for 1 dB of gain.
+priv const POINTS_PER_DB: f64 = 3.0
+
+// --- EQ graph ---
+
+priv const LOW_HZ: f64 = 20.0
+priv const HIGH_HZ: f64 = 20000.0
+priv const GRAPH_DB: f64 = 15.0
+
+/// Maps frequency and gain to a graph of the given size, and back.
+@derive(Copy, Eq, Show)
+pub struct Plot { pub w: f64, pub h: f64 }
+
+pub fn Plot.x(p: Plot, freq: f64) -> f64 { p.w * (freq / LOW_HZ).ln() / (HIGH_HZ / LOW_HZ).ln() }
+
+pub fn Plot.freq(p: Plot, x: f64) -> f64 { LOW_HZ * (HIGH_HZ / LOW_HZ).pow(x / p.w) }
+
+pub fn Plot.y(p: Plot, gain: f64) -> f64 { p.h / 2.0 * (1.0 - gain / GRAPH_DB) }
+
+pub fn Plot.gain(p: Plot, y: f64) -> f64 { GRAPH_DB * (1.0 - 2.0 * y / p.h) }
+
+/// `x` limited to what the editor offers for a band.
+pub fn BandField.limit(f: BandField, x: f64) -> f64 {
+    match f {
+        .Freq => std.num.clamp(x, 40.0, 16000.0)
+        .Gain => std.num.clamp(x, -12.0, 12.0)
+        .Q => std.num.clamp(x, 0.3, 6.0)
+    }
+}
+
+pub fn BandField.of(f: BandField, band: vocaster.dsp.Band) -> f64 {
+    match f { .Freq => band.freq, .Gain => band.gain, .Q => band.q }
+}
+
+priv fn BandField.put(f: BandField, mut band: vocaster.dsp.Band, x: f64) {
+    match f {
+        .Freq => band.freq = f.limit(x)
+        .Gain => band.gain = f.limit(x)
+        .Q => band.q = f.limit(x)
+    }
+}
+
+/// What a band's number field shows.
+pub fn App.field_text(app: App, band: u64, field: BandField) -> str {
+    if app.draft is .Some(draft) && draft.band == band && draft.field == field { return draft.text.clone() }
+    let x = field.of(app.bands[band])
+    match field {
+        .Freq => "${x.round().to_i64()}"
+        .Gain => vocaster.short(x)
+        .Q => std.text.fmt_f64_fixed(x, 2)
+    }
+}
+
+priv fn App.nearest_band(app: App, x: f64, y: f64, plot: Plot) -> u64 {
+    let best: u64 = 0
+    let distance = std.f64.INFINITY
+    for i in 0..app.bands.len() {
+        let dx = plot.x(app.bands[i].freq) - x
+        let dy = plot.y(app.bands[i].gain) - y
+        if dx * dx + dy * dy < distance {
+            distance = dx * dx + dy * dy
+            best = i
+        }
+    }
+    best
+}
+
+priv fn App.send_bands(mut app: App) {
+    app.session.edit.set_bands(app.bands)
+    app.decoded = app.session.edit.state.values(.Eq)
+}
+
+/// Whether Auto Gain has the gain to itself, so nothing else may change it.
+pub fn App.is_auto_gaining(app: App) -> bool { app.session.is_auto_gaining(app.ticked_at) }
+
+/// Takes over what the last tick read from the device.
+priv fn App.follow(mut app: App, now: u64) {
+    let fall = FALL_DB_PER_S * (now - app.ticked_at).to_f64() / 1e9
+    app.ticked_at = now
+    // The open question can no longer be answered.
+    if !app.session.connected() || app.is_auto_gaining() {
+        app.question = .None
+        app.gain_at_grab = .None
+    }
+    if !app.session.connected() { return }
+    if app.session.edit.state.is_on(.AutoGain) { app.auto_gain_seen = true }
+    let raw = app.session.edit.state.values(.Eq)
+    if raw != app.decoded {
+        app.bands = vocaster.dsp.decode_bands(raw)
+        app.decoded = raw
+        app.draft = .None
+    }
+    for i in 0..app.session.meters.len() {
+        let level = vocaster.dsp.meter_to_db(app.session.meters[i])
+        app.levels[i] = std.num.max(level, app.levels[i] - fall)
+        if i == 0 && (level >= app.peak.level || now >= app.peak.until) {
+            app.peak = Peak { level, until: now + PEAK_HOLD_NS }
+        }
+    }
+}
+
+pub fn App.update(mut app: App, move msg: Msg, now: u64) needs { vocaster.Usb, std.sys.Clock } {
+    if msg is .Tick {
+        app.session.tick(now)
+        app.follow(now)
+        return
+    }
+    if !app.session.connected() { return }
+    if !(msg is .Type { .. }) { app.draft = .None }
+    match move msg {
+        .Tick => {}
+        .Set { knob, value } => {
+            // The device sets the gain itself while Auto Gain runs.
+            let busy = app.is_auto_gaining() && (knob is .Gain | .Phantom)
+            if knob is .Phantom && value != 0.0 && !busy {
+                app.question = .Some(.Phantom)
+            } else if !busy {
+                app.session.edit.set_knob(knob, value)
+            }
+        }
+        .Level { channel, level } => {
+            let strip = app.session.edit.state.strip(channel)
+            app.session.edit.set_strip(channel, vocaster.Strip { level, ..strip })
+        }
+        .MuteChannel(channel) => {
+            let strip = app.session.edit.state.strip(channel)
+            app.session.edit.set_strip(channel, vocaster.Strip { muted: !strip.muted, ..strip })
+        }
+        .Preset(preset) => {
+            app.session.edit.apply_preset(preset)
+            app.bands = preset.voice().bands
+            app.decoded = app.session.edit.state.values(.Eq)
+        }
+        .AutoGain => app.session.edit.toggle(.AutoGain)
+        .GainDrag { grabbed, up } => {
+            if app.is_auto_gaining() { return }
+            if grabbed { app.gain_at_grab = .Some(app.session.edit.state.value(.Gain).to_f64()) }
+            let .Some(start) = app.gain_at_grab else { return }
+            let gain = std.num.clamp((start + up / POINTS_PER_DB).round(), 0.0, 70.0)
+            if gain != app.session.edit.state.value(.Gain).to_f64() { app.session.edit.set_knob(.Gain, gain) }
+        }
+        .EqDrag { grabbed, x, y, plot } => {
+            if grabbed {
+                app.held_band = app.nearest_band(x, y, plot)
+                return
+            }
+            BandField.Freq.put(mut app.bands[app.held_band], plot.freq(x).round())
+            BandField.Gain.put(mut app.bands[app.held_band], (plot.gain(y) * 2.0).round() / 2.0)
+            app.send_bands()
+        }
+        .Shape { band, shape } => {
+            app.bands[band].shape = shape
+            app.send_bands()
+        }
+        .Type { band, field, text } => {
+            if (try std.num.parse_f64(text)).ok() is .Some(x) && x == field.limit(x) {
+                field.put(mut app.bands[band], x)
+                app.send_bands()
+            }
+            app.draft = .Some(Draft { band, field, text })
+        }
+        .TypeDone => {}
+        .Ask(question) => { if !app.is_auto_gaining() { app.question = .Some(question) } }
+        .Answer(yes) => {
+            let question = std.mem.take(mut app.question)
+            if !yes { return }
+            match question {
+                .Some(.Phantom) => app.session.edit.switch(.Phantom, true)
+                .Some(.Reset) => {
+                    if (try vocaster.SettingsFile.parse(vocaster.DEFAULTS)).ok() is .Some(file) {
+                        app.session.edit.load(file)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}

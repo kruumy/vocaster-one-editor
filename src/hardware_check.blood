@@ -1,0 +1,109 @@
+/// Changes settings on a connected Vocaster One, reads them back and restores them. It briefly changes the sound,
+/// never turns on 48V, and stores nothing in flash itself: `blood run vocaster.hardware_check.main`.
+namespace vocaster.hardware_check
+
+priv struct Check { device: vocaster.Device, edit: vocaster.Edit, passed: u64 = 0, failed: u64 = 0 }
+
+priv fn Check.expect(mut c: Check, what: str, got: str, want: str) needs { std.sys.Stdio } {
+    if got == want {
+        c.passed += 1
+    } else {
+        c.failed += 1
+        std.sys.Stdio.eprintln("FAILED $what: got $got, expected $want")
+    }
+}
+
+/// Sends the pending changes and takes the device's own word for the result.
+priv fn Check.sync(mut c: Check) needs { vocaster.Usb, std.sys.Clock } fails { vocaster.DeviceError, vocaster.Rejected } {
+    c.edit.flush(mut c.device)?
+    std.sys.Clock.sleep(std.time.millis(vocaster.LAG_MS))
+    c.edit.state = c.device.read_state()?
+}
+
+priv fn other_value(state: vocaster.State, knob: vocaster.Knob) -> f64 {
+    let now = state.knob_value(knob)
+    match knob.label().kind {
+        .Switch => 1.0 - now
+        .Rumble => if now == 60.0 { 80.0 } else { 60.0 }
+        .Number(range) => if now >= range.high - 2.0 { now - 2.0 } else { now + 2.0 }
+    }
+}
+
+priv fn Check.run(mut c: Check) needs { vocaster.Usb, std.sys.Clock, std.sys.Stdio } fails { vocaster.DeviceError, vocaster.Rejected } {
+    // Enhance switches its parts, so it's checked first and stays on.
+    let states: [f64; 2] = [0.0, 1.0]
+    let parts: [vocaster.Knob; 2] = [.Enhance, .EqOn]
+    for on in states {
+        c.edit.set_knob(.Enhance, on)
+        c.sync()?
+        for part in parts {
+            c.expect(part.label().name, vocaster.short(c.edit.state.knob_value(part)), vocaster.short(on))
+        }
+    }
+    for knob in vocaster.KNOBS {
+        if knob is .Phantom | .Enhance || (knob is .MicOnly && c.edit.state.mic_only.is_none()) { continue }
+        let want = other_value(c.edit.state, knob)
+        c.edit.set_knob(knob, want)
+        c.sync()?
+        c.expect(knob.label().name, vocaster.short(c.edit.state.knob_value(knob)), vocaster.short(want))
+    }
+    for preset in vocaster.dsp.PRESETS {
+        c.edit.apply_preset(preset)
+        c.sync()?
+        c.expect("preset ${preset.voice().name}", "${c.edit.state.has_preset(preset)}", "true")
+    }
+    for channel in vocaster.CHANNELS {
+        if !c.edit.state.mixer_supported() { break }
+        let quiet = vocaster.Strip { level: -30.0, muted: false }
+        c.edit.set_strip(channel, quiet)
+        c.sync()?
+        c.expect("mix ${channel.wiring().name}", c.edit.state.strip(channel).text(), quiet.text())
+        let muted = vocaster.Strip { level: -30.0, muted: true }
+        c.edit.set_strip(channel, muted)
+        c.sync()?
+        c.expect("mute ${channel.wiring().name}", c.edit.state.strip(channel).text(), muted.text())
+    }
+    c.edit.toggle(.AutoGain)
+    c.sync()?
+    c.expect("auto gain starts", "${c.edit.state.is_on(.AutoGain)}", "true")
+    c.edit.switch(.AutoGain, false)
+    c.sync()?
+    c.expect("auto gain cancels", c.edit.state.auto_gain_result(), "Auto Gain cancelled.")
+    c.expect("meters", "${c.device.read_meters()?.len()}", "${vocaster.METER_COUNT}")
+}
+
+priv fn check_device() -> bool
+    needs { vocaster.Usb, std.sys.Clock, std.sys.Stdio } fails { vocaster.DeviceError, vocaster.Rejected } {
+    let .Some(device) = vocaster.Device.open()? else {
+        fail vocaster.DeviceError { message: "No Vocaster One is connected" }
+    }
+    defer device.close()
+    let state = device.read_state()?
+    state.check_gain_is_settled()?
+    let before = vocaster.SettingsFile.of(state)
+    let c = Check { device: device.clone(), edit: vocaster.Edit { state } }
+    c.run() catch {
+        vocaster.DeviceError { message } | vocaster.Rejected { message } => {
+            c.failed += 1
+            std.sys.Stdio.eprintln("Stopped early: $message")
+        }
+    }
+    c.edit.load(before)
+    c.sync()?
+    c.expect("restored settings", vocaster.SettingsFile.of(c.edit.state).to_json(), before.to_json())
+    std.sys.Stdio.eprintln("${c.passed} passed, ${c.failed} failed")
+    c.failed == 0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    provide { vocaster.Foreign, vocaster.Usb.Live } {
+        try {
+            if check_device()? { 0 } else { 1 }
+        } catch {
+            vocaster.DeviceError { message } | vocaster.Rejected { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,32 @@
+namespace vocaster
+
+/// Read from a Vocaster One that appeared to be on factory settings, firmware 1749.
+pub const DEFAULTS: str = r#"{
+  "device": "Vocaster One",
+  "settings": {
+    "preampGainStage": [35],
+    "inputMutes": [0],
+    "enablePhantomPower": [0],
+    "inputDSP": [1],
+    "enablePhantomPersist": [0],
+    "enableMSD": [1],
+    "hotTargetNegDBFS": [21],
+    "directMonitorMainOffset": [0],
+    "compressorParams": [1, -503316480, 67108864, 50331648, 50331648, 251658240, 83886080],
+    "preCompFilterEnable": [1],
+    "preCompFilterCoeffs": [264787635, -529575271, 264787635, 531697479, -263291178, 268435456, -536870912, 268435456, 534698735, -266292598],
+    "peqEnable": [1],
+    "PEQCoeffs": [268133057, -533858845, 265797260, 533858845, -265494862, 272934004, -485013654, 229189079, 485013654, -233687627, 228408952, -170623211, 70271428, 231380524, -91002236, 0, 0, 0, 0, 0],
+    "mixerLevels": [-3, -3, 0, 0, 0, 0, 0, 0],
+    "mixerMutes": [0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "mixes": [
+    [5793, 5793, 8192, 0, 8192, 0, 0, 0],
+    [5793, 5793, 0, 8192, 0, 8192, 0, 0],
+    [5793, 0, 8192, 0, 8192, 0, 0, 0],
+    [5793, 0, 0, 8192, 0, 8192, 0, 0],
+    [0, 0, 0, 0, 0, 0, 8192, 0],
+    [0, 0, 0, 0, 0, 0, 0, 8192]
+  ],
+  "micOnly": false
+}"#

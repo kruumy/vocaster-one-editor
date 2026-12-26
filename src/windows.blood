@@ -1,0 +1,171 @@
+/// The only foreign code in the editor: finding the Vocaster and talking to it through WinUSB.
+/// Every buffer is a checked slice, so nothing here needs `std.Unsafe`.
+namespace vocaster
+
+@repr(C) @derive(Copy)
+pub struct PropertyKey { a: u32, b: u16, c: u16, d: u32, e: u32, id: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Setup { kind: u8, request: u8, value: u16, index: u16, length: u16 }
+
+pub shareable extern service CfgMgr {
+    fn list_size(mut size: u32, @ptr filter: [u16], flags: u32) -> u32 = "CM_Get_Device_ID_List_SizeW";
+    fn list(@ptr filter: [u16], @ptr mut ids: [u16], size: u32, flags: u32) -> u32 = "CM_Get_Device_ID_ListW";
+    fn locate(mut node: u32, @ptr id: [u16], flags: u32) -> u32 = "CM_Locate_DevNodeW";
+    fn property(node: u32, key: PropertyKey, mut kind: u32, @ptr mut out: [u16], mut size: u32, flags: u32) -> u32
+        = "CM_Get_DevNode_PropertyW";
+}
+
+pub shareable extern service Kernel32 {
+    fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64
+        = "CreateFileW";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+    fn console_users(@ptr mut ids: [u32], size: u32) -> u32 = "GetConsoleProcessList";
+    fn free_console() -> i32 = "FreeConsole";
+}
+
+pub shareable extern service WinUsb {
+    fn initialize(file: u64, mut usb: u64) -> i32 = "WinUsb_Initialize";
+    fn free(usb: u64) -> i32 = "WinUsb_Free";
+    fn set_policy(usb: u64, pipe: u8, policy: u32, size: u32, @ptr value: [u32]) -> i32 = "WinUsb_SetPipePolicy";
+    fn read_pipe(usb: u64, pipe: u8, @ptr mut out: [u8], size: u32, mut done: u32, overlapped: u64) -> i32
+        = "WinUsb_ReadPipe";
+    fn control_in(usb: u64, move setup: Setup, @ptr mut data: [u8], size: u32, mut done: u32, overlapped: u64) -> i32
+        = "WinUsb_ControlTransfer";
+    fn control_out(usb: u64, move setup: Setup, @ptr data: [u8], size: u32, mut done: u32, overlapped: u64) -> i32
+        = "WinUsb_ControlTransfer";
+}
+
+pub shareable extern service User32 {
+    fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW";
+}
+
+pub bundle Foreign = { CfgMgr, Kernel32, WinUsb, User32 }
+
+priv const HARDWARE_ID: str = r"USB\VID_1235&PID_8216&MI_03"
+priv const INTERFACE: u16 = 3
+priv const NOTIFY_PIPE: u8 = 0x83
+priv const PIPES: [u8; 2] = [0, NOTIFY_PIPE]
+priv const PRESENT_BY_ENUMERATOR: u32 = 0x101
+/// DEVPKEY_Device_PDOName
+priv const OBJECT_NAME: PropertyKey = PropertyKey { a: 0xa45c254e, b: 0xdf1c, c: 0x4efd, d: 0xd1672080, e: 0xe050a846, id: 16 }
+priv const READ_WRITE: u32 = 0xC0000000
+priv const SHARE_READ_WRITE: u32 = 3
+priv const OPEN_EXISTING: u32 = 3
+priv const OVERLAPPED: u32 = 0x40000000
+priv const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+priv const TRANSFER_TIMEOUT: u32 = 3
+priv const TIMEOUT_MS: u32 = 1000
+priv const ERROR_ACCESS_DENIED: u32 = 5
+priv const ERROR_TIMEOUT: u32 = 121
+priv const ICON_ERROR: u32 = 0x10
+
+/// Closes the empty console Windows opens when the program is double-clicked.
+pub fn drop_own_console() needs { Kernel32 } {
+    let users = Vec.filled<u32>(2, 0)
+    if Kernel32.console_users(mut users, 2) == 1 { let _ = Kernel32.free_console() }
+}
+
+/// Shows a message that outlives the window, which may be closed or never have opened.
+pub fn show_error(message: str) needs { User32 } {
+    let _ = User32.message_box(0, std.sys.utf8_to_utf16_nul(message), std.sys.utf8_to_utf16_nul("Vocaster One editor"), ICON_ERROR)
+}
+
+priv fn text(units: [u16]) -> str {
+    let end = units.len()
+    for i in 0..units.len() {
+        if units[i] == 0 { end = i; break }
+    }
+    std.sys.utf16_slice_to_utf8(units[..end]) ?? ""
+}
+
+/// The kernel object name of the control interface.
+priv fn find() -> Option<str> needs { CfgMgr } {
+    let filter = std.sys.utf8_to_utf16_nul(HARDWARE_ID)
+    let size: u32 = 0
+    if CfgMgr.list_size(mut size, filter, PRESENT_BY_ENUMERATOR) != 0 || size < 2 { return .None }
+    let ids = Vec.filled<u16>(size.to_u64(), 0)
+    if CfgMgr.list(filter, mut ids, size, PRESENT_BY_ENUMERATOR) != 0 || ids[0] == 0 { return .None }
+    let node: u32 = 0
+    if CfgMgr.locate(mut node, ids, 0) != 0 { return .None }
+    let name = Vec.filled<u16>(256, 0)
+    let kind: u32 = 0
+    size = 512
+    if CfgMgr.property(node, OBJECT_NAME, mut kind, mut name, mut size, 0) != 0 { return .None }
+    .Some(text(name))
+}
+
+priv fn failure(action: str) -> DeviceError needs { Kernel32 } {
+    let code = Kernel32.last_error()
+    let reason = if code == ERROR_ACCESS_DENIED {
+        "another program is using it. Close Vocaster Hub and any other editor"
+    } else {
+        "Windows error $code"
+    }
+    DeviceError { message: "$action: $reason" }
+}
+
+priv fn connect(name: str) -> Link needs { Kernel32, WinUsb } fails { DeviceError } {
+    // The Vocaster registers no device-interface GUID, so it has no \\?\usb#... path.
+    let path = std.sys.utf8_to_utf16_nul("\\\\?\\GLOBALROOT$name")
+    let file = Kernel32.create_file(path, READ_WRITE, SHARE_READ_WRITE, 0, OPEN_EXISTING, OVERLAPPED, 0)
+    if file == INVALID_HANDLE { fail failure("Can't open the Vocaster") }
+    let link = Link { file }
+    if WinUsb.initialize(file, mut link.usb) == 0 {
+        let error = failure("Can't open the Vocaster")
+        let _ = Kernel32.close_handle(file)
+        fail error
+    }
+    for pipe in PIPES {
+        if WinUsb.set_policy(link.usb, pipe, TRANSFER_TIMEOUT, 4, [TIMEOUT_MS]) == 0 {
+            let error = failure("Can't set up the Vocaster")
+            disconnect(link)
+            fail error
+        }
+    }
+    link
+}
+
+priv fn disconnect(link: Link) needs { Kernel32, WinUsb } {
+    let _ = WinUsb.free(link.usb)
+    let _ = Kernel32.close_handle(link.file)
+}
+
+pub layer Usb.Live: Usb needs { CfgMgr, Kernel32, WinUsb } {
+    fn open() -> Option<Link> fails { DeviceError } {
+        let .Some(name) = find() else { return .None }
+        .Some(connect(name)?)
+    }
+
+    fn send(link: Link, request: u8, data: [u8]) fails { DeviceError } {
+        let done: u32 = 0
+        let setup = Setup { kind: 0x21, request, value: 0, index: INTERFACE, length: data.len().to_u16() }
+        if WinUsb.control_out(link.usb, setup, data, data.len().to_u32(), mut done, 0) == 0 {
+            fail failure("Can't write to the Vocaster")
+        }
+    }
+
+    fn receive(link: Link, request: u8, size: u64) -> Vec<u8> fails { DeviceError } {
+        let done: u32 = 0
+        let data = Vec.filled<u8>(size, 0)
+        let setup = Setup { kind: 0xA1, request, value: 0, index: INTERFACE, length: size.to_u16() }
+        if WinUsb.control_in(link.usb, setup, mut data, size.to_u32(), mut done, 0) == 0 {
+            fail failure("Can't read from the Vocaster")
+        }
+        data.truncate(done.to_u64())
+        data
+    }
+
+    fn notification(link: Link) -> Option<u32> fails { DeviceError } {
+        let done: u32 = 0
+        let packet = Vec.filled<u8>(64, 0)
+        if WinUsb.read_pipe(link.usb, NOTIFY_PIPE, mut packet, 64, mut done, 0) == 0 {
+            if Kernel32.last_error() == ERROR_TIMEOUT { return .None }
+            fail failure("Can't read from the Vocaster")
+        }
+        .Some(std.bytes.load_u32_le(packet, 0))
+    }
+
+    fn close(link: Link) { disconnect(link) }
+}

@@ -1,0 +1,281 @@
+/// A pretend Vocaster One for tests and for trying the editor without the hardware.
+namespace vocaster
+
+pub service Simulator {
+    fn plug(in_place: bool)
+    /// How often the settings were stored in flash.
+    fn saves() -> u64
+    /// The gain that would survive a power cut.
+    fn stored_gain() -> i32
+    fn stored(setting: Setting) -> Vec<i32>
+    /// Changes a setting the way the hardware's own buttons do.
+    fn press(setting: Setting, value: i32)
+    /// Stops acknowledging commands.
+    fn hang()
+    /// Gives each mix this many inputs, as other firmware does.
+    fn resize_mixes(inputs: u64)
+    fn mixes() -> Vec<Vec<u16>>
+}
+
+priv const MEMORY: u64 = 512
+priv const PARAMETER_CHANNEL: u64 = 500
+priv const PARAMETER_VALUE: u64 = 501
+priv const SAVE: u32 = 4
+/// Each setting's message is this plus its position in `SETTINGS`.
+priv const APPLY: u32 = 16
+priv const CHANGED: u32 = 0x400000
+priv const MS: u64 = 1_000_000
+priv const AUTO_GAIN_NS: u64 = 10_000 * MS
+priv const SETTLE_NS: u64 = 1500 * MS
+priv const PARTS_NS: u64 = 5 * MS
+priv const PLACEHOLDER_GAIN: i32 = 9
+
+priv struct Fake {
+    plugged: bool = true
+    hung: bool = false
+    memory: Vec<u8> = Vec.filled<u8>(MEMORY, 0)
+    mixes: Vec<Vec<u16>> = []
+    routes: Vec<u32> = []
+    reply: Vec<u8> = []
+    notices: Vec<u32> = []
+    saves: u64 = 0
+    now: u64 = 0
+    auto_gain_ends: Option<u64> = .None
+    gain_settles: Option<u64> = .None
+    gain_before: i32 = 0
+    /// The gain in flash.
+    stored_gain: i32 = 0
+    /// When Enhance's parts follow it.
+    parts_follow: Option<u64> = .None
+}
+
+/// Offset and width of a setting in the pretend memory.
+priv fn fake_place(setting: Setting) -> (u64, u64) {
+    let at: u64 = 8
+    for other in SETTINGS {
+        let width: u64 = match other { .Compressor | .HighPass | .Eq => 4, _ => 1 }
+        while at % width != 0 { at += 1 }
+        if other == setting { return (at, width) }
+        at += other.spec().count * width
+    }
+    (at, 1)
+}
+
+priv fn Fake.read(f: Fake, setting: Setting) -> Vec<i32> {
+    let place = fake_place(setting)
+    let values: Vec<i32> = []
+    for i in 0..setting.spec().count {
+        values.push(if place.1 == 4 {
+            std.bytes.load_i32_le(f.memory, place.0 + 4 * i)
+        } else {
+            f.memory[place.0 + i].to_i8().to_i32()
+        })
+    }
+    values
+}
+
+priv fn Fake.write(mut f: Fake, setting: Setting, values: [i32]) {
+    let place = fake_place(setting)
+    for i in 0..values.len() {
+        for byte in 0..place.1 {
+            f.memory[place.0 + i * place.1 + byte] = (values[i] >> (8 * byte.to_i32())).to_u8()
+        }
+    }
+}
+
+priv fn new_fake() -> Fake {
+    let f = Fake {}
+    let factory = SettingsFile.parse(DEFAULTS) ?? SettingsFile {}
+    for setting in SETTINGS {
+        if factory.settings.lookup(setting) is .Some(values) { f.write(setting, values) }
+    }
+    f.mixes = factory.mixes.clone()
+    for destination in DESTINATIONS { f.routes.push((capture_source(destination) ?? 0) << 12 | destination) }
+    f
+}
+
+priv fn fake_map() -> Vec<u8> {
+    let members: Vec<str> = [
+        "\"parameterChannel\":{\"offset\":$PARAMETER_CHANNEL,\"type\":\"uint8\",\"notify-device\":null}"
+        "\"parameterValue\":{\"offset\":$PARAMETER_VALUE,\"type\":\"uint8\",\"notify-device\":null}"
+    ]
+    for i in 0..SETTINGS.len() {
+        let place = fake_place(SETTINGS[i])
+        let kind = if place.1 == 4 { "int32" } else { "int8" }
+        let message = APPLY + i.to_u32()
+        members.push("\"${SETTINGS[i].spec().name}\":{\"offset\":${place.0},\"type\":\"$kind\",\"notify-device\":$message}")
+    }
+    let messages = "{\"eDEV_FCP_USER_MESSAGE_TYPE\":{\"enumerators\":{\"$SAVE_TO_FLASH\":$SAVE}}}"
+    let json = "{\"structs\":{\"APP_SPACE\":{\"members\":{${std.text.join(members, ",")}}}},\"enums\":$messages}"
+    let packed = std.compress.deflate.deflate_zlib(std.bytes.of_str(json))
+    std.bytes.of_str("${std.enc.base64_str(packed, .Standard)}\0")
+}
+
+priv fn Fake.apply(mut f: Fake, message: u32) {
+    if message == SAVE {
+        f.saves += 1
+        f.stored_gain = f.read(.Gain)[0]
+    }
+    if message < APPLY || message >= APPLY + SETTINGS.len().to_u32() { return }
+    let setting = SETTINGS[(message - APPLY).to_u64()]
+    let before = f.read(setting)[0]
+    if setting.spec().buffered { f.write(setting, [f.memory[PARAMETER_VALUE].to_i32()]) }
+    if setting is .Enhance && f.read(.Enhance)[0] != before { f.parts_follow = .Some(f.now + PARTS_NS) }
+    if setting is .AutoGain {
+        let running = f.read(.AutoGain)[0] == 1
+        f.auto_gain_ends = if running { .Some(f.now + AUTO_GAIN_NS) } else { .None }
+        if running {
+            f.gain_before = f.read(.Gain)[0]
+            f.write(.Gain, [PLACEHOLDER_GAIN])
+        } else {
+            f.write(.AutoGainResult, [5])
+            f.write(.Gain, [f.gain_before])
+        }
+    }
+    f.notices.push(CHANGED)
+}
+
+/// Does what the device does by itself until `now`.
+priv fn Fake.advance(mut f: Fake, now: u64) {
+    f.now = now
+    if f.parts_follow is .Some(due) && now >= due {
+        // Unannounced, like the real one.
+        f.parts_follow = .None
+        let on = f.read(.Enhance)
+        f.write(.HighPassOn, on)
+        f.write(.EqOn, on)
+        f.write(.Compressor, on)
+    }
+    if f.auto_gain_ends is .Some(due) && now >= due {
+        f.auto_gain_ends = .None
+        f.write(.AutoGain, [0])
+        f.write(.AutoGainResult, [0])
+        f.gain_settles = .Some(due + SETTLE_NS)
+        f.notices.push(CHANGED)
+    }
+    if f.gain_settles is .Some(due) && now >= due {
+        f.gain_settles = .None
+        f.write(.Gain, [42])
+        f.notices.push(CHANGED)
+    }
+}
+
+priv fn Fake.meters(f: Fake) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..METER_COUNT {
+        let wave = ((f.now.to_f64() / (250 * MS).to_f64() + i.to_f64()).sin() + 1.0) / 2.0
+        let loudness = if i == 0 { f.read(.Gain)[0].to_f64() / 70.0 } else { 0.5 }
+        let silent = i == 0 && f.read(.Mute)[0] == 1
+        out.push_u32_le(if silent { 0 } else { (4095.0 * loudness * (0.1 + 0.9 * wave * wave)).to_u32() })
+    }
+    out
+}
+
+priv fn Fake.handle(mut f: Fake, packet: [u8]) {
+    let command = std.bytes.load_u32_le(packet, 0)
+    let data = packet[HEADER_SIZE..]
+    let body = std.bytes.Bytes.new()
+    match command {
+        INIT_2 => {
+            for i in 0..21 { body.push_u32_le(if i == 2 { 1749 } else { 0 }) }
+        }
+        DEVMAP_INFO => {
+            body.push_u16_le(0)
+            body.push_u16_le(fake_map().len().to_u16())
+        }
+        GET_DEVMAP => {
+            let map = fake_map()
+            let from = std.bytes.load_u32_le(data, 0).to_u64() * DEVMAP_BLOCK
+            body.push_bytes(map.view_of()[from..std.num.min(from + DEVMAP_BLOCK, map.len())])
+        }
+        MIX_INFO => body.push_bytes([f.mixes.len().to_u8(), f.mixes[0].len().to_u8(), 0, 0, 0, 0, 0, 0])
+        GET_MIX => {
+            for gain in f.mixes[std.bytes.load_u16_le(data, 0).to_u64()] { body.push_u16_le(gain) }
+        }
+        SET_MIX => {
+            let mix = std.bytes.load_u16_le(data, 0).to_u64()
+            for i in 0..f.mixes[mix].len() { f.mixes[mix][i] = std.bytes.load_u16_le(data, 2 + 2 * i) }
+        }
+        GET_ROUTES => {
+            for entry in f.routes { body.push_u32_le(entry) }
+        }
+        SET_ROUTES => {
+            for i in 0..DESTINATIONS.len() { f.routes[i] = std.bytes.load_u32_le(data, 4 + 4 * i) }
+        }
+        GET_METER => body.push_bytes(f.meters())
+        GET_DATA => {
+            let from = std.bytes.load_u32_le(data, 0).to_u64()
+            body.push_bytes(f.memory.view_of()[from..from + std.bytes.load_u32_le(data, 4).to_u64()])
+        }
+        SET_DATA => {
+            let at = std.bytes.load_u32_le(data, 0).to_u64()
+            for i in 8..data.len() { f.memory[at + i - 8] = data[i] }
+        }
+        DATA_CMD => f.apply(std.bytes.load_u32_le(data, 0))
+        _ => {}
+    }
+    let reply = std.bytes.Bytes.new()
+    reply.push_u32_le(command)
+    reply.push_u16_le(body.len().to_u16())
+    reply.push_u16_le(std.bytes.load_u16_le(packet, 6))
+    reply.push_u64_le(0)
+    reply.push_bytes(body)
+    f.reply = std.bytes.Bytes.into_vec(move reply)
+    f.notices.push(ACK)
+}
+
+pub layer Usb.Simulated: Usb, Simulator needs { std.sys.Clock } {
+    let fake: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(new_fake())
+
+    fn open() -> Option<Link> fails { DeviceError } {
+        let plugged = std.sync.Shared.with_mutex(fake) { mut f => f.plugged }
+        if plugged { .Some(Link { file: 1 }) } else { .None }
+    }
+
+    fn send(link: Link, request: u8, data: [u8]) fails { DeviceError } {
+        let now = std.sys.Clock.now()
+        let plugged = std.sync.Shared.with_mutex(fake) { mut f =>
+            f.advance(now)
+            if f.plugged { f.handle(data) }
+            f.plugged
+        }
+        if !plugged { fail broken("Can't write to the Vocaster: it was unplugged") }
+    }
+
+    fn receive(link: Link, request: u8, size: u64) -> Vec<u8> fails { DeviceError } {
+        std.sync.Shared.with_mutex(fake) { mut f => std.mem.take(mut f.reply) }
+    }
+
+    fn notification(link: Link) -> Option<u32> fails { DeviceError } {
+        std.sync.Shared.with_mutex(fake) { mut f =>
+            if f.hung { .None } else { (try f.notices.remove(0)).ok() }
+        }
+    }
+
+    fn close(link: Link) {}
+
+    fn plug(in_place: bool) { std.sync.Shared.with_mutex(fake) { mut f => f.plugged = in_place } }
+
+    fn saves() -> u64 { std.sync.Shared.with_mutex(fake) { mut f => f.saves } }
+
+    fn stored_gain() -> i32 { std.sync.Shared.with_mutex(fake) { mut f => f.stored_gain } }
+
+    fn stored(setting: Setting) -> Vec<i32> { std.sync.Shared.with_mutex(fake) { mut f => f.read(setting) } }
+
+    fn press(setting: Setting, value: i32) {
+        std.sync.Shared.with_mutex(fake) { mut f =>
+            if setting.spec().buffered { f.memory[PARAMETER_VALUE] = value.to_u8() } else { f.write(setting, [value]) }
+            for i in 0..SETTINGS.len() { if SETTINGS[i] == setting { f.apply(APPLY + i.to_u32()) } }
+        }
+    }
+
+    fn hang() { std.sync.Shared.with_mutex(fake) { mut f => f.hung = true } }
+
+    fn resize_mixes(inputs: u64) {
+        std.sync.Shared.with_mutex(fake) { mut f =>
+            for mix in mut f.mixes { mix = Vec.filled<u16>(inputs, vocaster.dsp.MIX_MAX) }
+        }
+    }
+
+    fn mixes() -> Vec<Vec<u16>> { std.sync.Shared.with_mutex(fake) { mut f => f.mixes.clone() } }
+}

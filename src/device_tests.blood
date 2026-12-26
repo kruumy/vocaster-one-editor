@@ -1,0 +1,350 @@
+namespace vocaster
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn edit_of(mut d: Device) -> Edit needs { Usb } fails { DeviceError } { Edit { state: d.read_state()? } }
+
+priv fn connected() -> Session needs { Usb, std.sys.Clock } {
+    let s = Session {}
+    s.attach(Session.search(), 0)
+    s.tick(0)
+    s
+}
+
+/// Lets time pass in steps of a twentieth of a second.
+priv fn Session.run(mut s: Session, steps: u64) needs { Usb, std.sys.Clock } {
+    for _ in 0..steps {
+        std.sys.Clock.sleep(std.time.millis(50))
+        s.tick(std.sys.Clock.now())
+    }
+}
+
+test "reads the factory state" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let state = d.read_state()?
+        assert state.firmware == 1749
+        assert state.value(.Gain) == 35
+        assert state.values(.MixerLevels) == [-3, -3, 0, 0, 0, 0, 0, 0]
+        assert state.mic_only == .Some(false)
+        assert state.mixer_supported()
+        assert state.strip(.Mic) == Strip { level: -3.0, muted: false }
+        assert state.high_pass() == .Some(80.0)
+        assert state.compressor().threshold == -30.0
+        assert d.read_meters()?.len() == METER_COUNT
+    }
+}
+
+test "changes reach the device" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        e.set_value(.Gain, 51)
+        e.flush(mut d)?
+        assert !e.unsaved // the device stores this one itself
+        e.apply_preset(.Radio)
+        e.set_strip(.Loopback1, Strip { level: -12.0, muted: false })
+        e.set_strip(.Aux, Strip { level: -6.0, muted: true })
+        e.set_mic_only(true)
+        e.mute_speakers(true)
+        e.flush(mut d)?
+        assert e.unsaved
+        assert e.pending.is_empty()
+
+        let state = d.read_state()?
+        assert state.value(.Gain) == 51
+        assert state.has_preset(.Radio)
+        assert !state.has_preset(.Clean)
+        assert state.high_pass() == .Some(60.0)
+        assert state.compressor().amount() == 75.0
+        assert state.strip(.Loopback1) == Strip { level: -12.0, muted: false }
+        assert state.strip(.Aux) == Strip { level: -6.0, muted: true }
+        assert state.mixes[0][1] == 0
+        assert state.mic_only == .Some(true)
+        assert state.speakers_muted()
+        e.set_mic_only(false)
+        e.flush(mut d)?
+        assert d.read_state()?.mic_only == .Some(false)
+    }
+}
+
+test "refuses values that could hurt" {
+    assert !Setting.Gain.accepts([71])
+    assert !Setting.Gain.accepts([-1])
+    assert !Setting.Gain.accepts([1, 2])
+    assert !Setting.AutoGainResult.accepts([0])
+    assert !Setting.MixerLevels.accepts([13, 0, 0, 0, 0, 0, 0, 0])
+    let unstable = Vec.filled<i32>(20, 0)
+    unstable[4] = 1 << 28
+    assert !Setting.Eq.accepts(unstable)
+    unstable[4] = 0
+    assert Setting.Eq.accepts(unstable)
+    let compressor = vocaster.dsp.encode_compressor(vocaster.dsp.compressor_from_amount(75.0))
+    assert Setting.Compressor.accepts(compressor)
+    compressor[2] = 0
+    assert !Setting.Compressor.accepts(compressor)
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let refused = try { d.write_setting(.Gain, [71])? } catch { Rejected { .. } => true, DeviceError { .. } => false }
+        assert refused
+        assert d.read_state()?.value(.Gain) == 35
+    }
+}
+
+test "every slider position the editor offers is accepted" {
+    for tenth in 0..=1000 {
+        let c = vocaster.dsp.compressor_from_amount(tenth.to_f64() / 10.0)
+        assert Setting.Compressor.accepts(vocaster.dsp.encode_compressor(c))
+    }
+    let freqs: [f64; 4] = [40.0, 300.0, 4000.0, 16000.0]
+    let gains: [f64; 3] = [-12.0, 0.0, 12.0]
+    let qs: [f64; 2] = [0.3, 6.0]
+    let shapes: [vocaster.dsp.Shape; 2] = [.Peak, .Shelf]
+    for shape in shapes {
+        for freq in freqs {
+            for gain in gains {
+                for q in qs {
+                    let bands = Vec.filled<vocaster.dsp.Band>(3, vocaster.dsp.Band { shape, freq, q, gain })
+                    assert Setting.Eq.accepts(vocaster.dsp.encode_bands(bands))
+                }
+            }
+        }
+    }
+    for step in 0..=66 { assert valid_mix([vocaster.dsp.db_to_mix(step.to_f64() - 60.0)]) }
+}
+
+test "session follows the hardware and saves once, late" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        assert s.connected()
+        assert s.edit.state.value(.Gain) == 35
+        Simulator.press(.Mute, 1)
+        s.tick(SECOND)
+        s.tick(SECOND)
+        assert s.edit.state.is_on(.Mute)
+
+        s.edit.apply_preset(.Warm)
+        s.tick(2 * SECOND)
+        s.tick(3 * SECOND)
+        s.edit.set_strip(.Aux, Strip { level: 0.0, muted: false })
+        s.tick(3 * SECOND)
+        s.tick(4 * SECOND)
+        assert Simulator.saves() == 0
+        s.tick(5 * SECOND)
+        s.tick(6 * SECOND)
+        assert Simulator.saves() == 1
+        s.close(6 * SECOND)?
+        assert Simulator.saves() == 1
+    }
+}
+
+test "closing stores unsaved changes" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.set_value(.AutoGainTarget, 12)
+        s.close(6 * SECOND)?
+        assert Simulator.stored(.AutoGainTarget) == [12]
+        assert Simulator.saves() == 1
+    }
+}
+
+test "session reconnects, and still saves what it sent before" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.apply_preset(.Warm)
+        s.tick(1)
+        Simulator.plug(false)
+        s.tick(2)
+        assert !s.connected()
+        assert s.problem != ""
+        assert !s.is_searching(3)
+        assert s.is_searching(2 * SECOND)
+        s.attach(Session.search(), 2 * SECOND)
+        assert s.problem == ""
+        Simulator.plug(true)
+        s.attach(Session.search(), 4 * SECOND)
+        s.tick(4 * SECOND)
+        assert s.connected()
+        assert Simulator.saves() == 1
+    }
+}
+
+test "a silent device is dropped" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        Simulator.hang()
+        s.tick(1)
+        assert !s.connected()
+        assert s.problem.contains("not acknowledged")
+        s.attach(Session.search(), 5 * SECOND)
+        assert !s.is_searching(5 * SECOND) // the wait counts from the end of the attempt
+    }
+}
+
+test "Enhance and its parts follow the button on the unit" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        let presses: [bool; 4] = [false, true, false, true]
+        for on in presses {
+            Simulator.press(.Enhance, if on { 1 } else { 0 })
+            s.run(12)
+            assert s.edit.state.is_on(.Enhance) == on
+            assert s.edit.state.is_on(.EqOn) == on
+            assert s.edit.state.is_on(.HighPassOn) == on
+            assert s.edit.state.compressor().enabled == on
+        }
+    }
+}
+
+test "the parts of Enhance stay off while it's off" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.switch(.Enhance, false)
+        assert !s.edit.state.is_on(.EqOn) && !s.edit.state.compressor().enabled
+        s.run(12)
+        s.edit.switch(.EqOn, true)
+        s.edit.set_knob(.Compression, 80.0)
+        s.run(12)
+        assert Simulator.stored(.EqOn) == [0]
+        assert Simulator.stored(.Compressor)[0] == 0
+        assert !s.edit.state.is_on(.EqOn)
+    }
+}
+
+test "auto gain stores only the gain it settles on" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.switch(.AutoGain, true)
+        s.run(190)
+        assert s.edit.state.is_on(.AutoGain)
+        assert Simulator.saves() == 0
+        s.run(60)
+        assert !s.edit.state.is_on(.AutoGain)
+        assert s.edit.state.auto_gain_result() == "Auto Gain finished."
+        assert Simulator.saves() == 1
+        assert Simulator.stored_gain() == 42
+    }
+}
+
+test "closing cancels auto gain" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.switch(.AutoGain, true)
+        s.tick(1)
+        s.tick(2)
+        assert Simulator.stored(.Gain) == [9]
+        s.close(3)?
+        assert Simulator.stored(.AutoGain) == [0]
+        assert Simulator.stored_gain() == 35
+    }
+}
+
+test "settings files round-trip" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        e.apply_preset(.Bright)
+        e.set_strip(.ShowMix, Strip { level: -20.0, muted: false })
+        e.flush(mut d)?
+        let text = SettingsFile.of(d.read_state()?).to_json()
+        e.load(SettingsFile.parse(DEFAULTS)?)
+        e.flush(mut d)?
+        assert SettingsFile.of(d.read_state()?).to_json() == "$DEFAULTS\n"
+        e.load(SettingsFile.parse(text)?)
+        e.flush(mut d)?
+        assert SettingsFile.of(d.read_state()?).to_json() == text
+    }
+}
+
+priv fn refused(text: str) -> bool {
+    try { let _ = SettingsFile.parse(text)?; false } catch { Rejected { .. } => true }
+}
+
+test "bad settings files are refused whole" {
+    assert !refused(DEFAULTS)
+    assert !refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [35]}}"#)
+    assert refused("nope")
+    assert refused("[]")
+    assert refused(r#"{"device": "Vocaster Two", "settings": {}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": []}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [71]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [4294967331]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [3.5]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": 35}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"autogainInProgress": [1]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"other": [1]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {}, "mixes": [[1]]}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {"mixerMutes": [1, 0, 0, 0, 0, 0, 0, 0]}}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {}, "micOnly": 1}"#)
+}
+
+test "phantom power is noticed in a file" {
+    let on = SettingsFile.parse(r#"{"device": "Vocaster One", "settings": {"enablePhantomPower": [1]}}"#)?
+    assert on.turns_on_phantom(State {})
+    assert !SettingsFile.parse(DEFAULTS)?.turns_on_phantom(State {})
+}
+
+test "the loudest mixer level can be unmuted" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        e.set_strip(.Aux, Strip { level: 12.0, muted: true })
+        e.flush(mut d)?
+        e.set_strip(.Aux, Strip { muted: false, ..e.state.strip(.Aux) })
+        e.flush(mut d)?
+        assert d.read_state()?.strip(.Aux) == Strip { level: 12.0, muted: false }
+    }
+}
+
+test "a refused change doesn't hold up the others" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let s = connected()
+        s.edit.set_value(.Gain, 71)
+        s.edit.set_value(.AutoGainTarget, 12)
+        s.tick(1)
+        assert s.refusal.contains("preampGainStage")
+        assert s.edit.state.value(.Gain) == 35
+        assert Simulator.stored(.AutoGainTarget) == [12]
+        s.tick(3 * SECOND)
+        assert Simulator.saves() == 1
+
+        s.edit.set_value(.AutoGainTarget, 13)
+        s.edit.set_value(.Gain, 71)
+        let refused = try { s.close(4 * SECOND)?; false } catch { Rejected { .. } => true, _ => ? }
+        assert refused
+        assert Simulator.saves() == 2
+    }
+}
+
+test "a part of Enhance that a file turns off stays off" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        e.switch(.Enhance, false)
+        e.flush(mut d)?
+        std.sys.Clock.sleep(std.time.millis(LAG_MS))
+        e.load(SettingsFile.parse(r#"{"device": "Vocaster One", "settings": {"inputDSP": [1], "peqEnable": [0]}}"#)?)
+        e.flush(mut d)?
+        std.sys.Clock.sleep(std.time.millis(LAG_MS))
+        let state = d.read_state()?
+        assert state.is_on(.Enhance)
+        assert state.is_on(.HighPassOn)
+        assert !state.is_on(.EqOn)
+    }
+}
+
+test "an unknown mixer is left out of settings files and left alone" {
+    provide { std.sys.Clock.Test, Usb.Simulated } {
+        Simulator.resize_mixes(9)
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        let text = SettingsFile.of(e.state).to_json()
+        assert !text.contains("mix")
+        e.load(SettingsFile.parse(text)?)
+        e.load(SettingsFile.parse(DEFAULTS)?)
+        assert !e.pending.contains(.Setting(.MixerMutes))
+        let before = Simulator.mixes()
+        e.flush(mut d)?
+        assert Simulator.mixes() == before
+    }
+}

@@ -1,0 +1,672 @@
+/// How the window looks.
+namespace vocaster.gui
+
+priv const GAP: f32 = 10.0
+priv const PAD: f32 = 16.0
+priv const HEADER_H: f32 = 48.0
+priv const DEVICE_H: f32 = 96.0
+priv const TOP_H: f32 = 296.0
+priv const BOTTOM_H: f32 = 360.0
+priv const LEFT_MIN_W: f32 = 520.0
+/// Below this width everything goes in one column.
+priv const WIDE: f32 = 1080.0
+priv const DARK: ui.tokens.Theme = .Dark
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+priv fn page() -> ui.Color { rgb(0x000000) }
+priv fn panel() -> ui.Color { rgb(0x161618) }
+priv fn line() -> ui.Color { rgb(0x3f3f44) }
+priv fn ink() -> ui.Color { rgb(0xffffff) }
+priv fn dim() -> ui.Color { rgb(0xb4b4ba) }
+priv fn live() -> ui.Color { rgb(0x0cd69b) }
+priv fn warm() -> ui.Color { rgb(0xffc65a) }
+priv fn hot() -> ui.Color { rgb(0xff4a3d) }
+priv fn danger() -> ui.Color { rgb(0xb00616) }
+
+priv fn fixed(pt: f32) -> ui.Sizing { .Fixed { pt } }
+
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }))
+}
+
+priv fn fill(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, fixed(0.0)) }
+
+/// Places `body` at (x, y) in the surrounding stack.
+priv fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, body)
+}
+
+priv fn card(mut v: ui.View<Msg>, key: str, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(panel()), radius: 8.0, pad: ui.Insets.xy(PAD, 12.0) })
+    v.col(key, ui.Box { w: fixed(w), h: fixed(h), gap: 8.0, style }, body)
+}
+
+@derive(Copy)
+priv enum Tone { Plain, Danger }
+
+priv const FADED: f32 = 0.45
+
+/// A button that stays lit while `on`.
+priv fn chip(
+    mut v: ui.View<Msg>, key: str, label: str, on: bool, tone: Tone, w: ui.Sizing, move msg: Msg, disabled: bool = false,
+) {
+    let lit = if tone is .Danger { danger() } else { ink() }
+    let text = if on && (tone is .Plain) { page() } else { ink() }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(text)
+        bg: .Some(if on { lit } else { ui.Color.clear() })
+        hover_bg: .Some(if on { lit } else { rgb(0x2c2c30) })
+        border_w: 1.0
+        border: .Some(if on { lit } else { rgb(0x77777d) })
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 5.0)
+        opacity: if disabled { FADED } else { 1.0 }
+    })
+    let checked = if on { ui.CHECKED } else { 0 }
+    if disabled {
+        v.row(key, ui.Box { w, h: fixed(30.0), align: .Center, justify: .Center, style }) { mut v =>
+            words(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, text)
+        }
+        v.describe(ui.DISABLED | checked, "")
+        return
+    }
+    v.button_box(key, label, w, fixed(30.0), style, move msg)
+    v.describe(checked, "")
+}
+
+priv fn toggle(
+    mut v: ui.View<Msg>, key: str, label: str, state: vocaster.State, knob: vocaster.Knob, w: f32, disabled: bool = false,
+) {
+    let on = state.knob_value(knob) != 0.0
+    if disabled { return draw_dead_toggle(mut v, key, label, on, w) }
+    v.row(key, ui.Box { w: fixed(w) }) { mut v =>
+        ui.kit.switch_compact(mut v, "switch", label, on, .Set { knob, value: if on { 0.0 } else { 1.0 } }, DARK)
+    }
+}
+
+/// Looks like the kit's compact switch, which can't be disabled.
+priv fn draw_dead_toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32) {
+    v.row(key, ui.Box {
+        w: fixed(w), h: fixed(42.0), align: .Center
+        style: v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }, opacity: FADED })
+    }) { mut v =>
+        words(mut v, "label", label, 13.0, ui.FACE_REGULAR, dim())
+        fill(mut v, "gap")
+        let track = ui.kit.COMPACT_SWITCH.track(36.0, 11.0)
+        v.stack("track", ui.Box { w: fixed(track.w), h: fixed(track.h) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: track, fill: rgb(0x77777d), radius: track.h / 2.0 })
+            let thumb = ui.kit.COMPACT_SWITCH.thumb(if on { 1.0 } else { 0.0 }, 0.0)
+            let _ = v.paint_rect(ui.PaintRect { at: thumb, fill: ink(), radius: thumb.h / 2.0 })
+        }
+    }
+    v.describe(ui.DISABLED | if on { ui.CHECKED } else { 0 }, "")
+}
+
+priv fn slider(
+    mut v: ui.View<Msg>, label: str, state: vocaster.State, knob: vocaster.Knob, w: f32, disabled: bool = false,
+) {
+    let .Number(range) = knob.label().kind else { return }
+    v.col(label, ui.Box { w: fixed(w) }) { mut v =>
+        v.row("line", ui.Box {}) { mut v =>
+            words(mut v, "label", label, 13.0, ui.FACE_REGULAR, dim())
+            fill(mut v, "gap")
+            words(mut v, "value", state.knob_text(knob), 13.0, ui.FACE_SEMIBOLD, ink())
+        }
+        let spec = ui.kit.SliderSpec {
+            min: range.low.to_f32(), max: range.high.to_f32(), step: range.step.to_f32(), width: w, disabled
+        }
+        ui.kit.slider(mut v, "slider", label, state.knob_value(knob).to_f32(), spec, DARK) { x =>
+            .Set { knob, value: x.to_f64() }
+        }
+    }
+}
+
+pub fn App.draw(app: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(page()) })
+    v.stack("window", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            draw_header(app, mut v)
+            if app.session.connected() { draw_editor(app, mut v) } else if !app.starting { draw_missing(app, mut v) }
+        }
+        if app.question is .Some(question) { draw_question(question, mut v) }
+    }
+}
+
+priv fn draw_header(app: App, mut v: ui.View<Msg>) {
+    let connected = app.session.connected()
+    v.row("header", ui.Box { h: fixed(HEADER_H), gap: 8.0, align: .Center }) { mut v =>
+        words(mut v, "name", "vocaster", 20.0, ui.FACE_SEMIBOLD, ink())
+        words(mut v, "one", "one", 20.0, ui.FACE_LIGHT, ink())
+        if app.starting { return }
+        v.spacer("gap", fixed(8.0), fixed(0.0))
+        let dot = v.style(ui.Style { bg: .Some(if connected { live() } else { hot() }), corners: .Circle })
+        v.rect("dot", ui.Box { w: fixed(8.0), h: fixed(8.0), style: dot })
+        let status = if connected { "Connected, firmware ${app.session.edit.state.firmware}" } else { "Not connected" }
+        words(mut v, "status", status, 13.0, ui.FACE_REGULAR, dim())
+        if app.session.refusal != "" { words(mut v, "refusal", app.session.refusal, 13.0, ui.FACE_SEMIBOLD, hot()) }
+        fill(mut v, "rest")
+        if connected { chip(mut v, "reset", "Reset to defaults", false, .Plain, .Hug, .Ask(.Reset), app.is_auto_gaining()) }
+    }
+}
+
+priv fn draw_missing(app: App, mut v: ui.View<Msg>) {
+    v.col("missing", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        let unplugged = app.session.problem == ""
+        let title = if unplugged { "Plug in your Vocaster One" } else { "Can't use the Vocaster One" }
+        words(mut v, "title", title, 20.0, ui.FACE_SEMIBOLD, ink())
+        let hint = if unplugged { "The editor connects by itself." } else { app.session.problem }
+        words(mut v, "hint", hint, 14.0, ui.FACE_REGULAR, dim())
+    }
+}
+
+priv fn draw_question(question: Question, mut v: ui.View<Msg>) {
+    let title = match question { .Phantom => "Turn on 48V phantom power?", .Reset => "Reset to defaults?" }
+    let text = match question {
+        .Phantom => "It can damage some ribbon microphones."
+        .Reset => "This replaces every setting. To keep the current ones, close the editor and run \"vocaster export FILE\" first."
+    }
+    let yes = match question { .Phantom => "Turn on 48V", .Reset => "Reset" }
+    ui.kit.dialog(mut v, "question", true, title, DARK, .Answer(false)) { mut v =>
+        words(mut v, "text", text, 13.0, ui.FACE_REGULAR, dim())
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            fill(mut v, "gap")
+            chip(mut v, "no", "Cancel", false, .Plain, .Hug, .Answer(false))
+            chip(mut v, "yes", yes, true, .Danger, .Hug, .Answer(true))
+        }
+    }
+}
+
+priv fn draw_editor(app: App, mut v: ui.View<Msg>) {
+    let inner = v.vp().w - 24.0
+    let wide = inner >= WIDE
+    let left = if wide { std.num.max(LEFT_MIN_W, inner * 5.0 / 12.0) } else { inner }
+    let right = if wide { inner - left - GAP } else { inner }
+    let room = v.vp().h - HEADER_H - DEVICE_H - TOP_H - HEADING_H - 3.0 * GAP - 2.0
+    let bottom = if wide { std.num.max(BOTTOM_H, room) } else { BOTTOM_H }
+    v.scroll("editor", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        if wide {
+            v.row("top", ui.Box { gap: GAP }) { mut v =>
+                draw_microphone(app, mut v, left)
+                draw_mixer(app, mut v, right)
+            }
+        } else {
+            draw_microphone(app, mut v, left)
+            draw_mixer(app, mut v, right)
+        }
+        draw_enhance(app, mut v, left, right, wide, bottom)
+        draw_device(app, mut v, inner)
+    }
+}
+
+// --- Microphone ---
+
+priv const UNIT_W: f32 = 290.0
+priv const UNIT_H: f32 = 226.0
+priv const KNOB_R: f32 = 38.0
+priv const KNOB_Y: f32 = 82.0
+priv const GAIN_X: f32 = 92.0
+/// Sweep of the gain knob and its meter, clockwise from the right.
+priv const SWEEP_FROM: f32 = 2.356
+priv const SWEEP: f32 = 4.712
+
+priv fn knob_marks(mut v: ui.View<Msg>, x: f32) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x: x - KNOB_R, y: KNOB_Y - KNOB_R, w: 2.0 * KNOB_R, h: 2.0 * KNOB_R }
+        fill: rgb(0x242427), radius: KNOB_R, border_w: 1.0, border_color: rgb(0x4a4a4e)
+    })
+}
+
+/// A sketch of the unit itself: its gain knob and keys work like the real ones.
+priv fn draw_unit(app: App, mut v: ui.View<Msg>) {
+    let state = app.session.edit.state
+    let gain = state.value(.Gain).to_f32()
+    v.stack("unit", ui.Box { w: fixed(UNIT_W), h: fixed(UNIT_H) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 0.0, y: 0.0, w: UNIT_W, h: UNIT_H }
+            fill: rgb(0x0d0d0f), radius: 78.0, border_w: 4.0, border_color: rgb(0xc4252a)
+        })
+        knob_marks(mut v, GAIN_X)
+        knob_marks(mut v, UNIT_W - GAIN_X)
+        v.canvas_static("dial", ui.Size { w: UNIT_W, h: UNIT_H }) { mut c =>
+            let center = ui.canvas.Pt.new(GAIN_X, KNOB_Y)
+            let radius = KNOB_R + 11.0
+            c.arc(center, radius, SWEEP_FROM, SWEEP_FROM + SWEEP, ui.canvas.StrokeStyle { width: 5.0, ink: rgb(0x2a2a2d) })
+            let level = 1.0 + app.levels[0].to_f32() / 60.0
+            let zones: [(f32, f32, ui.Color); 3] = [(0.0, 0.7, live()), (0.7, 0.9, warm()), (0.9, 1.0, hot())]
+            for zone in zones {
+                if level > zone.0 {
+                    let to = std.num.min(level, zone.1)
+                    c.arc(
+                        center, radius, SWEEP_FROM + SWEEP * zone.0, SWEEP_FROM + SWEEP * to,
+                        ui.canvas.StrokeStyle { width: 5.0, ink: zone.2 },
+                    )
+                }
+            }
+            let mark = ui.canvas.StrokeStyle { width: 3.0, ink: ink() }
+            let up = ui.canvas.Pt.new(GAIN_X + KNOB_R - 16.0, KNOB_Y)
+            let rim = ui.canvas.Pt.new(GAIN_X + KNOB_R - 4.0, KNOB_Y)
+            let angle = SWEEP_FROM + SWEEP * gain / 70.0
+            c.line(up.rotate(center, angle), rim.rotate(center, angle), mark)
+            let idle = ui.canvas.StrokeStyle { width: 3.0, ink: rgb(0x5a5a60) }
+            let x = UNIT_W - GAIN_X
+            c.line(ui.canvas.Pt.new(x, KNOB_Y - KNOB_R + 4.0), ui.canvas.Pt.new(x, KNOB_Y - KNOB_R + 16.0), idle)
+        }
+        // A shortcut for the slider beside it, so it's hidden from assistive technology.
+        at(mut v, "gain", GAIN_X - KNOB_R - 14.0, KNOB_Y - KNOB_R - 14.0) { mut v =>
+            v.rect("grab", ui.Box { w: fixed(2.0 * KNOB_R + 28.0), h: fixed(2.0 * KNOB_R + 28.0) })
+            v.on_drag { ev =>
+                if ev.kind is .Start | .Move {
+                    .Some(.GainDrag { grabbed: ev.kind is .Start, up: (ev.start_y - ev.y).to_f64() })
+                } else {
+                    .None
+                }
+            }
+            v.decorative()
+        }
+        at(mut v, "keys", 24.0, 158.0) { mut v =>
+            v.row("row", ui.Box { w: fixed(UNIT_W - 48.0), gap: 4.0 }) { mut v =>
+                let running = state.is_on(.AutoGain)
+                chip(mut v, "auto", if running { "Cancel" } else { "Auto Gain" }, running, .Plain, .Fill, .AutoGain)
+                let enhanced = state.is_on(.Enhance)
+                chip(mut v, "enhance", "Enhance", enhanced, .Plain, .Fill, .Set { knob: .Enhance, value: if enhanced { 0.0 } else { 1.0 } })
+                let muted = state.is_on(.Mute)
+                chip(mut v, "mute", "Mute", muted, .Danger, .Fill, .Set { knob: .Mute, value: if muted { 0.0 } else { 1.0 } })
+            }
+        }
+    }
+}
+
+priv fn reading(db: f64) -> str { if db <= vocaster.dsp.MIN_DB { "-∞" } else { "${db.round().to_i64()}" } }
+
+priv fn draw_microphone(app: App, mut v: ui.View<Msg>, w: f32) {
+    let state = app.session.edit.state
+    let running = state.is_on(.AutoGain)
+    let busy = app.is_auto_gaining()
+    card(mut v, "microphone", w, TOP_H) { mut v =>
+        words(mut v, "title", "Microphone", 16.0, ui.FACE_BOLD, ink())
+        v.row("body", ui.Box { gap: 18.0 }) { mut v =>
+            draw_unit(app, mut v)
+            let side = w - 2.0 * PAD - UNIT_W - 18.0
+            v.col("side", ui.Box { w: fixed(side), gap: 10.0 }) { mut v =>
+                slider(mut v, "Gain", state, .Gain, side, busy)
+                v.row("level", ui.Box {}) { mut v =>
+                    words(mut v, "label", "Peak", 13.0, ui.FACE_REGULAR, dim())
+                    fill(mut v, "gap")
+                    let peak = app.peak.level
+                    words(mut v, "value", "${reading(peak)} dBFS", 13.0, ui.FACE_SEMIBOLD, if peak > -1.0 { hot() } else { ink() })
+                }
+                let phantom = state.is_on(.Phantom)
+                chip(mut v, "48v", "48V", phantom, .Danger, .Fill, .Set { knob: .Phantom, value: if phantom { 0.0 } else { 1.0 } }, busy)
+                slider(mut v, "Auto Gain target", state, .AutoGainTarget, side)
+                let news = if running {
+                    "Speak at your normal volume for 10 seconds…"
+                } else if app.auto_gain_seen {
+                    state.auto_gain_result()
+                } else {
+                    ""
+                }
+                words(mut v, "news", news, 12.0, ui.FACE_REGULAR, dim())
+            }
+        }
+    }
+}
+
+// --- Mixer ---
+
+priv const FADER_H: f32 = 160.0
+priv const FADER_W: f32 = 64.0
+priv const THUMB_H: f32 = 14.0
+priv const METER_W: f32 = 6.0
+
+priv fn draw_mixer(app: App, mut v: ui.View<Msg>, w: f32) {
+    let state = app.session.edit.state
+    card(mut v, "mixer", w, TOP_H) { mut v =>
+        words(mut v, "title", "Mixer", 16.0, ui.FACE_BOLD, ink())
+        if !state.mixer_supported() {
+            words(mut v, "unsupported", "This firmware uses a mixer layout the editor doesn't know.", 13.0, ui.FACE_REGULAR, dim())
+            return
+        }
+        v.row("channels", ui.Box { gap: 8.0 }) { mut v =>
+            for channel in vocaster.CHANNELS { draw_channel(app, mut v, channel) }
+        }
+    }
+}
+
+priv fn draw_channel(app: App, mut v: ui.View<Msg>, channel: vocaster.Channel) {
+    let strip = app.session.edit.state.strip(channel)
+    let wiring = channel.wiring()
+    v.col(wiring.name, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        words(mut v, "name", wiring.name, 13.0, ui.FACE_SEMIBOLD, ink())
+        draw_fader(app, mut v, channel, strip)
+        let level = if strip.level <= vocaster.dsp.MIN_DB { "Off" } else { "${vocaster.short(strip.level)} dB" }
+        words(mut v, "level", level, 13.0, ui.FACE_REGULAR, if strip.muted { rgb(0x77777d) } else { ink() })
+        chip(mut v, "mute", "Mute", strip.muted, .Danger, fixed(72.0), .MuteChannel(channel))
+    }
+}
+
+priv fn meter_color(db: f64) -> ui.Color {
+    if db > -6.0 { hot() } else if db > -18.0 { warm() } else { live() }
+}
+
+priv fn level_of(channel: vocaster.Channel, db: f64) -> Msg {
+    .Level { channel, level: std.num.clamp(db, vocaster.dsp.MIN_DB, vocaster.MAX_LEVEL) }
+}
+
+priv fn draw_fader(app: App, mut v: ui.View<Msg>, channel: vocaster.Channel, strip: vocaster.Strip) {
+    let low = vocaster.dsp.MIN_DB
+    let travel = FADER_H - THUMB_H
+    let ratio = std.num.clamp((strip.level - low) / (vocaster.MAX_LEVEL - low), 0.0, 1.0).to_f32()
+    let thumb_y = travel * (1.0 - ratio)
+    let wiring = channel.wiring()
+    v.stack("fader", ui.Box { w: fixed(FADER_W), h: fixed(FADER_H) }) { mut v =>
+        let track = ui.PaintRect { at: ui.Rect { x: 18.0, y: THUMB_H / 2.0, w: 4.0, h: travel }, fill: line(), radius: 2.0 }
+        let _ = v.paint_rect(track)
+        let set = if strip.muted { rgb(0x77777d) } else { ink() }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 18.0, y: thumb_y + THUMB_H / 2.0, w: 4.0, h: travel - thumb_y }, fill: set, radius: 2.0
+        })
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: 6.0, y: thumb_y, w: 28.0, h: THUMB_H }, fill: set, radius: 4.0
+        })
+        for i in 0..wiring.meters.len() {
+            let level = app.levels[wiring.meters[i]]
+            let x = 44.0 + i.to_f32() * (METER_W + 3.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: METER_W, h: FADER_H }, fill: rgb(0x2a2a2d), radius: 3.0 })
+            let h = FADER_H * (1.0 + level / 60.0).to_f32()
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: FADER_H - h, w: METER_W, h }, fill: meter_color(level), radius: 3.0
+            })
+        }
+        let id = v.scope_id().child("action")
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), radius: 6.0, focus_for: id
+        })
+        v.button_box("action", "${wiring.name} level", .Fill, .Fill, style, level_of(channel, strip.level))
+        v.describe(0, strip.text())
+        v.on_drag { ev =>
+            if !(ev.kind is .Start | .Move) { return .None }
+            let r = 1.0 - (ev.y - ev.rect.y - THUMB_H / 2.0) / (ev.rect.h - THUMB_H)
+            .Some(level_of(channel, (low + r.to_f64() * (vocaster.MAX_LEVEL - low)).round()))
+        }
+        v.on_key(.Up, ui.Mods {}, level_of(channel, strip.level + 1.0))
+        v.on_key(.Down, ui.Mods {}, level_of(channel, strip.level - 1.0))
+        v.on_key(.PageUp, ui.Mods {}, level_of(channel, strip.level + 6.0))
+        v.on_key(.PageDown, ui.Mods {}, level_of(channel, strip.level - 6.0))
+        v.on_key(.Home, ui.Mods {}, level_of(channel, low))
+        v.on_key(.End, ui.Mods {}, level_of(channel, vocaster.MAX_LEVEL))
+    }
+}
+
+// --- Enhance ---
+
+priv const CURVE: f32 = 132.0
+priv const HEADING_H: f32 = 50.0
+priv const PRESETS_H: f32 = 38.0
+priv const DYNAMICS_H: f32 = 236.0
+
+/// Everything Enhance switches. When `wide`, its two halves line up with the cards above.
+priv fn draw_enhance(app: App, mut v: ui.View<Msg>, left: f32, right: f32, wide: bool, eq_h: f32) {
+    let state = app.session.edit.state
+    let first = left - 2.0 * PAD
+    let second = right - 2.0 * PAD
+    let gap = PAD + (GAP - 1.0) / 2.0
+    let h = if wide { HEADING_H + eq_h } else { HEADING_H + PRESETS_H + DYNAMICS_H + 2.0 * GAP + eq_h }
+    card(mut v, "enhance", if wide { left + GAP + right } else { left }, h) { mut v =>
+        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            words(mut v, "title", "Enhance", 16.0, ui.FACE_BOLD, ink())
+            if wide {
+                v.spacer("space", fixed(18.0), fixed(0.0))
+                draw_presets(state, mut v, fixed(84.0))
+            }
+            fill(mut v, "gap")
+            toggle(mut v, "on", "Use Enhance", state, .Enhance, 170.0)
+        }
+        if wide {
+            v.row("halves", ui.Box { gap }) { mut v =>
+                draw_dynamics(state, mut v, first)
+                v.rect("divider", ui.Box { w: fixed(1.0), h: fixed(eq_h - 24.0), style: v.style(ui.Style { bg: .Some(line()) }) })
+                draw_eq(app, mut v, second, eq_h)
+            }
+        } else {
+            v.row("presets", ui.Box { gap: 6.0 }) { mut v => draw_presets(state, mut v, .Fill) }
+            draw_dynamics(state, mut v, first)
+            v.rect("divider", ui.Box { h: fixed(1.0), style: v.style(ui.Style { bg: .Some(line()) }) })
+            draw_eq(app, mut v, second, eq_h)
+        }
+    }
+}
+
+priv fn draw_presets(state: vocaster.State, mut v: ui.View<Msg>, w: ui.Sizing) {
+    for preset in vocaster.dsp.PRESETS {
+        let name = preset.voice().name
+        chip(mut v, name, name, state.has_preset(preset), .Plain, w, .Preset(preset))
+    }
+}
+
+/// Rumble cut and compressor.
+priv fn draw_dynamics(state: vocaster.State, mut v: ui.View<Msg>, inner: f32) {
+    let off = !state.is_on(.Enhance)
+    v.col("dynamics", ui.Box { w: fixed(inner), gap: 8.0 }) { mut v =>
+        v.row("rumble", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            words(mut v, "label", "Rumble cut", 13.0, ui.FACE_REGULAR, dim())
+            v.spacer("gap", fixed(6.0), fixed(0.0))
+            let cuts: [(str, f64); 3] = [("Off", 0.0), ("Low", 60.0), ("High", 80.0)]
+            for cut in cuts {
+                let on = state.knob_value(.RumbleCut) == cut.1
+                chip(mut v, cut.0, cut.0, on, .Plain, .Fill, .Set { knob: .RumbleCut, value: cut.1 }, off)
+            }
+        }
+        slider(mut v, "Compression", state, .Compression, inner, off)
+        v.row("details", ui.Box { gap: 18.0 }) { mut v =>
+            draw_transfer(state, mut v)
+            let each = (inner - CURVE - 36.0) / 2.0
+            v.col("first", ui.Box { w: fixed(each), gap: 6.0 }) { mut v =>
+                slider(mut v, "Threshold", state, .Threshold, each, off)
+                slider(mut v, "Knee", state, .Knee, each, off)
+                slider(mut v, "Release", state, .Release, each, off)
+            }
+            v.col("second", ui.Box { w: fixed(each), gap: 6.0 }) { mut v =>
+                slider(mut v, "Ratio", state, .Ratio, each, off)
+                slider(mut v, "Attack", state, .Attack, each, off)
+                slider(mut v, "Make-up", state, .Makeup, each, off)
+            }
+        }
+    }
+}
+
+priv fn transfer_point(input: f64, output: f64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(CURVE * (1.0 + input / 60.0).to_f32(), CURVE * ((12.0 - output) / 72.0).to_f32())
+}
+
+/// Output level against input level, -60 to 0 dB in and -60 to +12 dB out.
+priv fn draw_transfer(state: vocaster.State, mut v: ui.View<Msg>) {
+    let compressor = state.compressor()
+    let active = compressor.enabled && state.is_on(.Enhance)
+    let style = v.style(ui.Style { bg: .Some(page()), radius: 6.0, clip_children: true })
+    v.col("transfer", ui.Box { w: fixed(CURVE), h: fixed(CURVE), style }) { mut v =>
+        v.canvas_static("curve", ui.Size { w: CURVE, h: CURVE }) { mut c =>
+            let grid = ui.canvas.StrokeStyle { ink: rgb(0x2a2a2d) }
+            for i in 0..5 {
+                let db = i.to_f64() * 12.0 - 48.0
+                c.line(transfer_point(db, -60.0), transfer_point(db, 12.0), grid)
+                c.line(transfer_point(-60.0, db), transfer_point(0.0, db), grid)
+            }
+            c.line(transfer_point(-60.0, -60.0), transfer_point(0.0, 0.0), ui.canvas.StrokeStyle { ink: line() })
+            let curve = ui.canvas.StrokeStyle { width: 2.0, ink: if active { live() } else { line() } }
+            for i in 0..60 {
+                let from = i.to_f64() - 60.0
+                c.line(
+                    transfer_point(from, compressor.response(from)),
+                    transfer_point(from + 1.0, compressor.response(from + 1.0)),
+                    curve,
+                )
+            }
+        }
+    }
+    v.describe(0, "Compressor curve")
+}
+
+// --- EQ ---
+
+priv const HANDLE: f32 = 12.0
+
+priv fn draw_eq(app: App, mut v: ui.View<Msg>, inner: f32, h: f32) {
+    let state = app.session.edit.state
+    v.col("equalizer", ui.Box { w: fixed(inner), gap: 8.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center }) { mut v =>
+            words(mut v, "title", "EQ", 14.0, ui.FACE_BOLD, ink())
+            fill(mut v, "gap")
+            toggle(mut v, "on", "Use EQ", state, .EqOn, 140.0, !state.is_on(.Enhance))
+        }
+        draw_graph(app, mut v, inner, h - 170.0)
+        v.row("bands", ui.Box { gap: 12.0 }) { mut v =>
+            for i in 0..app.bands.len() { draw_band(app, mut v, i, (inner - 24.0) / 3.0) }
+        }
+    }
+}
+
+priv fn graph_text(mut v: ui.View<Msg>, text: str, x: f32, y: f32, color: ui.Color, font: ui.Font) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w: 48.0, h: 16.0 }, color, font })
+}
+
+/// Where `db` is drawn at `x`, kept just outside the graph at most.
+priv fn Plot.point(p: Plot, x: f64, db: f64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x.to_f32(), p.y(std.num.clamp(db, -GRAPH_DB - 1.0, GRAPH_DB + 1.0)).to_f32())
+}
+
+priv fn draw_graph(app: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let state = app.session.edit.state
+    let active = state.is_on(.Enhance) && state.is_on(.EqOn)
+    let accent = if active { live() } else { rgb(0x77777d) }
+    let plot = Plot { w: w.to_f64(), h: h.to_f64() }
+    let bands = app.bands
+    let style = v.style(ui.Style { bg: .Some(page()), radius: 6.0, clip_children: true })
+    v.stack("graph", ui.Box { w: fixed(w), h: fixed(h), style }) { mut v =>
+        let small = ui.Font.sized(11.0, ui.FACE_REGULAR)
+        let freqs: [f64; 8] = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
+        for freq in freqs {
+            let label = if freq < 1000.0 { "${freq.to_i64()} Hz" } else { "${(freq / 1000.0).to_i64()} kHz" }
+            graph_text(mut v, label, plot.x(freq).to_f32() + 5.0, h - 20.0, dim(), small)
+        }
+        let gains: [f64; 5] = [-10.0, -5.0, 0.0, 5.0, 10.0]
+        for gain in gains {
+            graph_text(mut v, "${gain.to_i64()} dB", 8.0, plot.y(gain).to_f32() - 18.0, dim(), small)
+        }
+        v.canvas_static("area", ui.Size { w, h }) { mut c =>
+            let ink = accent.with_alpha(0.16)
+            let steps: u64 = 60
+            let base = plot.point(0.0, 0.0).y
+            for i in 0..steps {
+                let x0 = plot.w * i.to_f64() / steps.to_f64()
+                let x1 = plot.w * (i + 1).to_f64() / steps.to_f64()
+                let a = plot.point(x0, response(bands, plot.freq(x0)))
+                let b = plot.point(x1, response(bands, plot.freq(x1)))
+                c.tri_solid(a, b, ui.canvas.Pt.new(a.x, base), ink, 0)
+                c.tri_solid(b, ui.canvas.Pt.new(b.x, base), ui.canvas.Pt.new(a.x, base), ink, 0)
+            }
+        }
+        v.canvas_static("curves", ui.Size { w, h }) { mut c =>
+            let grid = ui.canvas.StrokeStyle { ink: rgb(0x232326) }
+            for freq in freqs { c.line(plot.point(plot.x(freq), 16.0), plot.point(plot.x(freq), -16.0), grid) }
+            for gain in gains {
+                let shade = if gain == 0.0 { ui.canvas.StrokeStyle { ink: line() } } else { grid }
+                c.line(plot.point(0.0, gain), plot.point(plot.w, gain), shade)
+            }
+            let faint = ui.canvas.StrokeStyle { ink: accent.with_alpha(0.45) }
+            for band in bands {
+                for i in 0..40 {
+                    let x0 = plot.w * i.to_f64() / 40.0
+                    let x1 = plot.w * (i + 1).to_f64() / 40.0
+                    c.line(
+                        plot.point(x0, vocaster.dsp.band_response(band, plot.freq(x0))),
+                        plot.point(x1, vocaster.dsp.band_response(band, plot.freq(x1))),
+                        faint,
+                    )
+                }
+            }
+            let strong = ui.canvas.StrokeStyle { width: 2.5, ink: accent }
+            for i in 0..120 {
+                let x0 = plot.w * i.to_f64() / 120.0
+                let x1 = plot.w * (i + 1).to_f64() / 120.0
+                c.line(plot.point(x0, response(bands, plot.freq(x0))), plot.point(x1, response(bands, plot.freq(x1))), strong)
+            }
+        }
+        v.stack("handles", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..bands.len() {
+                let p = plot.point(plot.x(bands[i].freq), bands[i].gain)
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: p.x - HANDLE, y: p.y - HANDLE, w: 2.0 * HANDLE, h: 2.0 * HANDLE }
+                    fill: ink(), radius: HANDLE
+                })
+                let font = ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+                let _ = v.paint_text("${i + 1}", ui.PaintText {
+                    at: ui.Rect { x: p.x - HANDLE, y: p.y - 8.0, w: 2.0 * HANDLE, h: 16.0 }, color: page(), font
+                })
+            }
+            v.on_drag { ev =>
+                if ev.kind is .Start | .Move {
+                    .Some(.EqDrag {
+                        grabbed: ev.kind is .Start, x: (ev.x - ev.rect.x).to_f64(), y: (ev.y - ev.rect.y).to_f64(), plot
+                    })
+                } else {
+                    .None
+                }
+            }
+            v.describe(0, "EQ curve")
+        }
+    }
+}
+
+priv fn response(bands: [vocaster.dsp.Band], freq: f64) -> f64 {
+    let db: f64 = 0.0
+    for band in bands { db += vocaster.dsp.band_response(band, freq) }
+    db
+}
+
+priv fn draw_band(app: App, mut v: ui.View<Msg>, band: u64, w: f32) {
+    let shape = app.bands[band].shape
+    v.col("band ${band + 1}", ui.Box { w: fixed(w), gap: 6.0 }) { mut v =>
+        v.row("shape", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            words(mut v, "name", "Band ${band + 1}", 13.0, ui.FACE_SEMIBOLD, ink())
+            fill(mut v, "gap")
+            chip(mut v, "peak", "Peak", shape is .Peak, .Plain, .Hug, .Shape { band, shape: .Peak })
+            chip(mut v, "shelf", "High shelf", shape is .Shelf, .Plain, .Hug, .Shape { band, shape: .Shelf })
+        }
+        v.row("fields", ui.Box { gap: 8.0 }) { mut v =>
+            let fields: [(BandField, str); 3] = [(.Freq, "Hz"), (.Gain, "dB"), (.Q, "Q")]
+            for item in fields {
+                let (field, unit) = item
+                v.col(unit, ui.Box { gap: 3.0 }) { mut v =>
+                    words(mut v, "unit", unit, 12.0, ui.FACE_REGULAR, dim())
+                    let style = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink()), bg: .Some(page())
+                        border_w: 1.0, border: .Some(line()), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0)
+                    })
+                    let text = app.field_text(band, field)
+                    v.field("field", "Band ${band + 1} $unit", text, ui.FieldSpec { h: fixed(30.0), style }) { move text =>
+                        .Type { band, field, text }
+                    }
+                    v.on_key(.Enter, ui.Mods {}, .TypeDone)
+                    v.on_input { move ev => if ev.kind is .Blur { .Send(.TypeDone) } else { .Pass } }
+                }
+            }
+        }
+    }
+}
+
+// --- Device ---
+
+priv fn draw_device(app: App, mut v: ui.View<Msg>, w: f32) {
+    let state = app.session.edit.state
+    let each = (w - 2.0 * PAD - 24.0) / 4.0
+    card(mut v, "device", w, DEVICE_H - GAP) { mut v =>
+        words(mut v, "title", "Device", 16.0, ui.FACE_BOLD, ink())
+        v.row("switches", ui.Box { gap: 8.0 }) { mut v =>
+            if state.mic_only.is_some() { toggle(mut v, "mic", "Only the mic to PC apps", state, .MicOnly, each) }
+            toggle(mut v, "speakers", "Mute speakers", state, .SpeakerMute, each)
+            toggle(mut v, "persist", "Keep 48V after power-off", state, .PhantomPersist, each)
+            toggle(mut v, "disk", "Show welcome disk", state, .WelcomeDisk, each)
+        }
+    }
+}

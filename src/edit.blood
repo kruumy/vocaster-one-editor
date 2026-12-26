@@ -1,0 +1,265 @@
+/// Changes to a Vocaster One's state, in the terms people use. The GUI and the CLI share these.
+namespace vocaster
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Setting(Setting)
+    Mix(u64)
+    MicOnly
+}
+
+/// How long the device may take to show a change in its settings.
+pub const LAG_MS: i64 = 100
+
+/// A state and the parts of it the device doesn't have yet. Repeated changes to one part are sent once.
+pub struct Edit {
+    pub state: State = State {}
+    pub pending: Vec<Target> = []
+    /// The device has changes that a power cut would lose.
+    pub unsaved: bool = false
+}
+
+priv fn Edit.touch(mut e: Edit, target: Target) {
+    if !e.pending.contains(target) { e.pending.push(target) }
+}
+
+pub fn Edit.set(mut e: Edit, key: Setting, move values: Vec<i32>) {
+    e.state.settings.insert(key, move values)
+    if key is .Enhance { e.state.switch_parts() }
+    e.touch(.Setting(key))
+}
+
+pub fn Edit.set_value(mut e: Edit, key: Setting, value: i32) { e.set(key, [value]) }
+
+pub fn Edit.switch(mut e: Edit, key: Setting, on: bool) { e.set_value(key, if on { 1 } else { 0 }) }
+
+pub fn Edit.toggle(mut e: Edit, key: Setting) { e.switch(key, !e.state.is_on(key)) }
+
+pub fn Edit.set_mic_only(mut e: Edit, on: bool) {
+    e.state.mic_only = .Some(on)
+    e.touch(.MicOnly)
+}
+
+priv fn Edit.send(mut e: Edit, mut d: Device, target: Target) needs { Usb } fails { DeviceError, Rejected } {
+    match target {
+        .Setting(key) => {
+            let values = e.state.values(key)
+            // Enhance switches its parts itself. While it's off, one sent as on would play alone.
+            if !e.state.is_on(.Enhance) && (key is .HighPassOn | .Compressor | .EqOn) { values[0] = 0 }
+            if d.write_setting(key, values)? { e.unsaved = true }
+        }
+        .Mix(mix) => {
+            d.write_mix(mix, e.state.mixes[mix])?
+            e.unsaved = true
+        }
+        .MicOnly => {
+            d.write_mic_only(e.state.mic_only ?? false)?
+            e.unsaved = true
+        }
+    }
+}
+
+/// Sends the pending changes. If the device can't accept one, the others are still sent.
+pub fn Edit.flush(mut e: Edit, mut d: Device) needs { Usb, std.sys.Clock } fails { DeviceError, Rejected } {
+    let targets = std.mem.take(mut e.pending)
+    let refused: Option<Rejected> = .None
+    for target in targets {
+        try { e.send(mut d, target)? } catch {
+            Rejected { message } => refused = .Some(Rejected { message })
+            _ => ?
+        }
+    }
+    if e.state.is_on(.Enhance) && targets.contains(.Setting(.Enhance)) {
+        // Turning Enhance on turns on all its parts a moment later, so one that stays off is sent again after that.
+        let waited = false
+        for part in PARTS {
+            if e.state.is_on(part) { continue }
+            if !waited { std.sys.Clock.sleep(std.time.millis(LAG_MS)) }
+            waited = true
+            e.send(mut d, .Setting(part))?
+        }
+    }
+    if refused is .Some(why) { fail why }
+}
+
+/// Stores in flash what the device doesn't store itself.
+pub fn Edit.save(mut e: Edit, mut d: Device) needs { Usb } fails { DeviceError } {
+    if !e.unsaved { return }
+    d.save()?
+    e.unsaved = false
+}
+
+/// Sends and stores the pending changes. If the device can't accept one, the others are still stored.
+pub fn Edit.finish(mut e: Edit, mut d: Device) needs { Usb, std.sys.Clock } fails { DeviceError, Rejected } {
+    try { e.flush(mut d)? } catch {
+        Rejected { message } => {
+            e.save(mut d)?
+            fail Rejected { message }
+        }
+        _ => ?
+    }
+    e.save(mut d)?
+}
+
+/// Changes everything the file covers.
+pub fn Edit.load(mut e: Edit, file: SettingsFile) {
+    let mixer = e.state.mixer_supported()
+    for setting in SETTINGS {
+        if setting.is_fader() && !mixer { continue }
+        if file.settings.lookup(setting) is .Some(values) { e.set(setting, values) }
+    }
+    if mixer && file.mixes.len() == MIX_COUNT {
+        e.state.mixes = file.mixes.clone()
+        for mix in 0..MIX_COUNT { e.touch(.Mix(mix)) }
+    }
+    if e.state.mic_only.is_some() && file.mic_only is .Some(on) { e.set_mic_only(on) }
+}
+
+// --- Mixer ---
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Mic, Aux, Loopback1, Loopback2, ShowMix }
+
+pub const CHANNELS: [Channel; 5] = [.Mic, .Aux, .Loopback1, .Loopback2, .ShowMix]
+
+/// Mixer inputs are mic, aux, loopback 1 L/R, loopback 2 L/R, show mix L/R.
+/// Mixes 0-1 are the show mix, 2-3 the show mix without aux, 4-5 its master level.
+/// Meters are read at the mixer's inputs, because the USB capture meters go silent in "Mic only".
+pub struct Wiring {
+    pub name: str
+    pub inputs: Vec<u64>
+    /// (mix, input) pairs that carry this channel's gain.
+    pub routes: Vec<(u64, u64)>
+    /// Left and right, or one for the mono mic and aux.
+    pub meters: Vec<u64>
+}
+
+pub fn Channel.wiring(c: Channel) -> Wiring {
+    match c {
+        .Mic => Wiring { name: "Mic", inputs: [0], routes: [(0, 0), (1, 0), (2, 0), (3, 0)], meters: [0] }
+        .Aux => Wiring { name: "Aux", inputs: [1], routes: [(0, 1), (1, 1)], meters: [12] }
+        .Loopback1 => Wiring {
+            name: "Loopback 1", inputs: [2, 3], routes: [(0, 2), (1, 3), (2, 2), (3, 3)], meters: [13, 14]
+        }
+        .Loopback2 => Wiring {
+            name: "Loopback 2", inputs: [4, 5], routes: [(0, 4), (1, 5), (2, 4), (3, 5)], meters: [15, 16]
+        }
+        .ShowMix => Wiring { name: "Show mix", inputs: [6, 7], routes: [(4, 6), (5, 7)], meters: [6, 7] }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Strip { pub level: f64, pub muted: bool }
+
+/// The loudest a channel can be set to, in dB. `dsp.MIN_DB` is off.
+pub const MAX_LEVEL: f64 = 6.0
+
+pub fn State.strip(s: State, channel: Channel) -> Strip {
+    let wiring = channel.wiring()
+    let input = wiring.inputs[0]
+    let muted = s.values(.MixerMutes)[input] == 1
+    let route = wiring.routes[0]
+    let level = if muted {
+        s.values(.MixerLevels)[input].to_f64()
+    } else {
+        vocaster.dsp.mix_to_db(s.mixes[route.0][route.1])
+    }
+    Strip { level, muted }
+}
+
+pub fn Edit.set_strip(mut e: Edit, channel: Channel, strip: Strip) {
+    let wiring = channel.wiring()
+    let levels = e.state.values(.MixerLevels)
+    let mutes = e.state.values(.MixerMutes)
+    // The device remembers whole decibels.
+    let level = strip.level.round()
+    for input in wiring.inputs {
+        levels[input] = level.to_i32()
+        mutes[input] = if strip.muted { 1 } else { 0 }
+    }
+    e.set(.MixerLevels, levels)
+    e.set(.MixerMutes, mutes)
+    let gain = if strip.muted { 0 } else { vocaster.dsp.db_to_mix(level) }
+    for route in wiring.routes {
+        e.state.mixes[route.0][route.1] = gain
+        e.touch(.Mix(route.0))
+    }
+}
+
+// --- Enhance ---
+
+priv const PARTS: [Setting; 3] = [.HighPassOn, .Compressor, .EqOn]
+
+/// Shows what the device does by itself when Enhance changes: its parts go on or off with it.
+pub fn State.switch_parts(mut s: State) {
+    for key in PARTS {
+        let values = s.values(key)
+        if values.is_empty() { continue }
+        values[0] = s.value(.Enhance)
+        s.settings.insert(key, values)
+    }
+}
+
+pub fn State.compressor(s: State) -> vocaster.dsp.Compressor {
+    vocaster.dsp.decode_compressor(s.values(.Compressor))
+}
+
+pub fn Edit.set_compressor(mut e: Edit, c: vocaster.dsp.Compressor) {
+    e.set(.Compressor, vocaster.dsp.encode_compressor(c))
+}
+
+pub fn State.bands(s: State) -> Vec<vocaster.dsp.Band> { vocaster.dsp.decode_bands(s.values(.Eq)) }
+
+pub fn Edit.set_bands(mut e: Edit, bands: [vocaster.dsp.Band]) { e.set(.Eq, vocaster.dsp.encode_bands(bands)) }
+
+/// The rumble cut's frequency, or `.None` if it's off.
+pub fn State.high_pass(s: State) -> Option<f64> {
+    if s.is_on(.HighPassOn) { .Some(vocaster.dsp.decode_high_pass(s.values(.HighPass)).round()) } else { .None }
+}
+
+pub fn Edit.set_high_pass(mut e: Edit, freq: Option<f64>) {
+    e.switch(.HighPassOn, freq.is_some())
+    if freq is .Some(hz) { e.set(.HighPass, vocaster.dsp.encode_high_pass(hz)) }
+}
+
+pub fn State.has_preset(s: State, preset: vocaster.dsp.Preset) -> bool {
+    s.values(.Eq) == vocaster.dsp.encode_bands(preset.voice().bands)
+}
+
+pub fn Edit.apply_preset(mut e: Edit, preset: vocaster.dsp.Preset) {
+    let voice = preset.voice()
+    e.set_bands(voice.bands)
+    e.switch(.EqOn, true)
+    e.set_compressor(vocaster.dsp.compressor_from_amount(voice.amount))
+    e.set_high_pass(.Some(voice.high_pass))
+    e.switch(.Enhance, true)
+}
+
+// --- Device ---
+
+/// Bit 0 mutes the speakers; the headphones keep working.
+pub fn State.speakers_muted(s: State) -> bool { s.value(.SpeakerOutput) & 1 == 1 }
+
+pub fn Edit.mute_speakers(mut e: Edit, on: bool) {
+    e.set_value(.SpeakerOutput, e.state.value(.SpeakerOutput) & ~1 | if on { 1 } else { 0 })
+}
+
+/// While Auto Gain runs, and for 1.5 s after it ends, the device holds a placeholder gain that mustn't be stored.
+pub const AUTO_GAIN_SETTLE_MS: i64 = 2000
+
+/// Refuses to go on while the gain is Auto Gain's placeholder.
+pub fn State.check_gain_is_settled(s: State) fails { Rejected } {
+    if s.is_on(.AutoGain) { fail Rejected { message: "Auto Gain is running. Try again when it's done" } }
+}
+
+pub fn State.auto_gain_result(s: State) -> str {
+    match s.value(.AutoGainResult) {
+        0 => "Auto Gain finished."
+        1 => "Auto Gain couldn't set a level. Speak at your normal volume and try again."
+        2 => "Auto Gain failed: the level varied too much. Try again."
+        3 => "Auto Gain finished at maximum gain. Move closer to the microphone."
+        4 => "Auto Gain finished at minimum gain. Move away from the microphone."
+        5 => "Auto Gain cancelled."
+        _ => ""
+    }
+}
