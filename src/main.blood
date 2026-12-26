@@ -1,12 +1,24 @@
 namespace vocaster
 
+/// Runs a command line, or opens the window if it's empty. Returns the exit status.
+pub fn start(args: Vec<str>) -> u8
+    needs { Usb, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if !args.is_empty() { return run_cli(args) }
+    let .Some(problem) = vocaster.gui.run() else { return 0 }
+    complain(problem)
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    provide { Foreign, Usb.Live, ui.WindowHost, std.tasks.PoolTasks } {
-        if !args.is_empty() { return run_cli(args) }
-        drop_own_console()
-        let .Some(problem) = vocaster.gui.run() else { return 0 }
-        show_error(problem)
-        1
+    if std.os.target() is .Windows {
+        provide { Foreign, Usb.WinUsb, ui.WindowHost, std.tasks.PoolTasks } {
+            if !args.is_empty() { return run_cli(args) }
+            drop_own_console()
+            let .Some(problem) = vocaster.gui.run() else { return 0 }
+            show_error(problem)
+            1
+        }
+    } else {
+        provide { NativeUsb, Usb.Native, ui.WindowHost, std.tasks.PoolTasks } { start(args) }
     }
 }

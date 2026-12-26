@@ -95,15 +95,21 @@ priv fn check_device() -> bool
     c.failed == 0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
-    provide { vocaster.Foreign, vocaster.Usb.Live } {
-        try {
-            if check_device()? { 0 } else { 1 }
-        } catch {
-            vocaster.DeviceError { message } | vocaster.Rejected { message } => {
-                std.sys.Stdio.eprintln(message)
-                1
-            }
+priv fn exit_status() -> u8 needs { vocaster.Usb, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if check_device()? { 0 } else { 1 }
+    } catch {
+        vocaster.DeviceError { message } | vocaster.Rejected { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
         }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        provide { vocaster.Foreign, vocaster.Usb.WinUsb } { exit_status() }
+    } else {
+        provide { vocaster.NativeUsb, vocaster.Usb.Native } { exit_status() }
     }
 }

@@ -2,11 +2,5 @@
 namespace vocaster.demo
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let args = std.os.args()
-    provide { vocaster.Usb.Simulated, ui.WindowHost, std.tasks.PoolTasks } {
-        if !args.is_empty() { return vocaster.run_cli(args) }
-        let .Some(problem) = vocaster.gui.run() else { return 0 }
-        std.sys.Stdio.eprintln(problem)
-        1
-    }
+    provide { vocaster.Usb.Simulated, ui.WindowHost, std.tasks.PoolTasks } { vocaster.start(std.os.args()) }
 }

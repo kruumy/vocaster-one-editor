@@ -13,7 +13,14 @@ Package {
             "CreateFileW", "CloseHandle", "GetLastError", "GetConsoleProcessList", "FreeConsole"
             "WinUsb_Initialize", "WinUsb_Free", "WinUsb_SetPipePolicy", "WinUsb_ReadPipe", "WinUsb_ControlTransfer"
             "MessageBoxW"
+            "vocaster_usb_*"
         ]
+        macos: Link {
+            c_sources: ["native/usb_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["Foundation", "IOKit", "IOUSBHost"]
+        }
+        linux: Link { c_sources: ["native/usb_linux.c"], c_flags: ["-std=c23"] }
         windows: Link { libs: ["cfgmgr32", "kernel32", "winusb", "user32"] }
     }
 }

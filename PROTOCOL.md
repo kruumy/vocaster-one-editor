@@ -4,7 +4,7 @@ Sources: the Linux `mixer_scarlett2.c` driver, Vocaster Hub's binary, and a Voca
 
 ## Transport
 
-USB `1235:8216`, interface 3 (vendor class, bound to WinUSB). Integers are little-endian.
+USB `1235:8216`, interface 3 (vendor class; bound to WinUSB on Windows, to nothing on macOS and Linux). Integers are little-endian.
 
 1. Control OUT `21 02`, index 3: header `u32 command, u16 size, u16 sequence, u32 error, u32 pad`, then the payload.
 2. Interrupt IN `0x83` delivers a `u32` of flags. Bit 0 acknowledges the command; other bits report hardware changes.

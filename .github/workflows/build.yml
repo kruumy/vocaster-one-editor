@@ -1,0 +1,103 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.23
+  WGPU_VERSION: v29.0.1.1
+  WGPU_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, runner: windows-2025, program: vocaster.exe }
+          - { name: macos-arm64, runner: macos-15, program: vocaster }
+          - { name: linux-x64, runner: ubuntu-26.04, program: vocaster }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the window's libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends lld libwayland-dev libxcb1-dev libxcb-randr0-dev \
+            libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
+          prefix="$RUNNER_TEMP/wgpu-native"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+          echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$prefix"
+          mkdir -p dist
+          cp "$prefix/lib/libwgpu_native.so" dist/
+          # Blood ignores CPATH, so its UI guide passes these through a wrapper. $ORIGIN finds the copy beside the program.
+          cat > "$RUNNER_TEMP/wgpu-cc" <<EOF
+          #!/bin/sh
+          exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,'\$ORIGIN' "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/wgpu-cc"
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-cc" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          & $script -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          blood build vocaster.main -o "dist/${{ matrix.program }}"
+
+      # Runners have no Vocaster, so this shows that the program starts and can search for one.
+      - name: Look for a Vocaster
+        run: |
+          output=$("dist/${{ matrix.program }}" status 2>&1) || true
+          echo "$output"
+          [[ $output == *"No Vocaster One is connected"* ]]
+
+      # An archive, because artifacts lose the executable bit.
+      - name: Pack
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then cp -r linux dist/; fi
+          tar -czf "vocaster-${{ matrix.name }}.tar.gz" -C dist .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vocaster-${{ matrix.name }}
+          path: vocaster-${{ matrix.name }}.tar.gz
+          if-no-files-found: error

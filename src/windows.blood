@@ -1,4 +1,4 @@
-/// The only foreign code in the editor: finding the Vocaster and talking to it through WinUSB.
+/// Finds the Vocaster on Windows and talks to it through WinUSB.
 /// Every buffer is a checked slice, so nothing here needs `std.Unsafe`.
 namespace vocaster
 
@@ -8,6 +8,7 @@ pub struct PropertyKey { a: u32, b: u16, c: u16, d: u32, e: u32, id: u32 }
 @repr(C) @derive(Copy)
 pub struct Setup { kind: u8, request: u8, value: u16, index: u16, length: u16 }
 
+@target(os: "windows")
 pub shareable extern service CfgMgr {
     fn list_size(mut size: u32, @ptr filter: [u16], flags: u32) -> u32 = "CM_Get_Device_ID_List_SizeW";
     fn list(@ptr filter: [u16], @ptr mut ids: [u16], size: u32, flags: u32) -> u32 = "CM_Get_Device_ID_ListW";
@@ -16,6 +17,7 @@ pub shareable extern service CfgMgr {
         = "CM_Get_DevNode_PropertyW";
 }
 
+@target(os: "windows")
 pub shareable extern service Kernel32 {
     fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64
         = "CreateFileW";
@@ -25,6 +27,7 @@ pub shareable extern service Kernel32 {
     fn free_console() -> i32 = "FreeConsole";
 }
 
+@target(os: "windows")
 pub shareable extern service WinUsb {
     fn initialize(file: u64, mut usb: u64) -> i32 = "WinUsb_Initialize";
     fn free(usb: u64) -> i32 = "WinUsb_Free";
@@ -37,6 +40,7 @@ pub shareable extern service WinUsb {
         = "WinUsb_ControlTransfer";
 }
 
+@target(os: "windows")
 pub shareable extern service User32 {
     fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW";
 }
@@ -111,7 +115,7 @@ priv fn connect(name: str) -> Link needs { Kernel32, WinUsb } fails { DeviceErro
     let path = std.sys.utf8_to_utf16_nul("\\\\?\\GLOBALROOT$name")
     let file = Kernel32.create_file(path, READ_WRITE, SHARE_READ_WRITE, 0, OPEN_EXISTING, OVERLAPPED, 0)
     if file == INVALID_HANDLE { fail failure("Can't open the Vocaster") }
-    let link = Link { file }
+    let link = Link { handle: file }
     if WinUsb.initialize(file, mut link.usb) == 0 {
         let error = failure("Can't open the Vocaster")
         let _ = Kernel32.close_handle(file)
@@ -129,10 +133,10 @@ priv fn connect(name: str) -> Link needs { Kernel32, WinUsb } fails { DeviceErro
 
 priv fn disconnect(link: Link) needs { Kernel32, WinUsb } {
     let _ = WinUsb.free(link.usb)
-    let _ = Kernel32.close_handle(link.file)
+    let _ = Kernel32.close_handle(link.handle)
 }
 
-pub layer Usb.Live: Usb needs { CfgMgr, Kernel32, WinUsb } {
+pub layer Usb.WinUsb: Usb needs { CfgMgr, Kernel32, WinUsb } {
     fn open() -> Option<Link> fails { DeviceError } {
         let .Some(name) = find() else { return .None }
         .Some(connect(name)?)

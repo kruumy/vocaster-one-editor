@@ -1,18 +1,41 @@
 # Vocaster One editor
 
-Edit a Focusrite Vocaster One without Vocaster Hub: one native Windows program with a window and a command line, written in
-[Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
+Edit a Focusrite Vocaster One without Vocaster Hub: one native program with a window and a command line, for Windows, macOS
+and Linux, written in [Blood](https://github.com/anomalyco/blood). Unofficial, and only for the Vocaster One.
+
+The macOS and Linux versions are new and haven't been tried on a real Vocaster yet.
 
 ![The editor window: microphone, mixer, Enhance, EQ and device settings](screenshot.png)
 
 ```sh
-blood build vocaster.main -o vocaster.exe
+blood build vocaster.main -o vocaster.exe  # Windows
+blood build vocaster.main -o vocaster      # macOS and Linux
 ```
 
-Run `vocaster.exe` without arguments to open the window. Close Vocaster Hub first: only one program can hold the control
+macOS needs version 15 or later on Apple silicon, and the Xcode Command Line Tools 16.3 or later. For Linux, see [below](#linux).
+
+Run the program without arguments to open the window. Close Vocaster Hub first: only one program can hold the control
 interface. Changes apply immediately and are saved on the device two seconds later, so the editor only has to run while you edit.
 
+## Linux
+
+The window needs a Vulkan driver, `wgpu-native` v29 and some development packages:
+[Blood's UI guide](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/ui/README.md) lists them. Without them, only the command line
+works.
+
+Recent kernels have their own mixer for the Vocaster, which can't share it with the editor. These files turn that mixer off, so
+`alsamixer` and `alsa-scarlett-gui` lose its controls, and let you use the Vocaster without `sudo`. Sound keeps working.
+
+```sh
+sudo cp linux/70-vocaster.rules /etc/udev/rules.d/
+sudo cp linux/vocaster.conf /etc/modprobe.d/
+```
+
+Then restart the computer. To undo it, delete both files and restart.
+
 ## Command line
+
+On macOS and Linux, write `./vocaster` instead of `.\vocaster.exe`.
 
 ```sh
 .\vocaster.exe status
@@ -39,5 +62,5 @@ blood test
 - `blood run vocaster.demo.main` opens the editor on a simulated Vocaster.
 - `blood run vocaster.hardware_check.main` checks a connected one. It briefly changes the sound, then restores it.
 
-The code uses no `std.Unsafe`. All calls into Windows' USB API are in [windows.blood](src/windows.blood);
-[PROTOCOL.md](PROTOCOL.md) describes what they carry.
+The Blood code uses no `std.Unsafe`. All calls into Windows' USB API are in [windows.blood](src/windows.blood). macOS and Linux go
+through [unix.blood](src/unix.blood) to a small C file each in [native](native/). [PROTOCOL.md](PROTOCOL.md) describes what they carry.

@@ -62,5 +62,5 @@ pub fn run() -> Option<str> needs { vocaster.Usb, ui.WindowHost, std.sys.Clock, 
             return .Some("The last changes may not be stored: $message")
         }
     }
-    if r.open_error_count() > 0 { .Some("Windows couldn't open the window") } else { .None }
+    if r.open_error_count() > 0 { .Some("The window couldn't be opened") } else { .None }
 }

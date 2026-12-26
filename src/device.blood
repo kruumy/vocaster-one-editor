@@ -3,7 +3,11 @@ namespace vocaster
 
 /// An open connection to the control interface.
 @derive(Copy)
-pub struct Link { pub file: u64, pub usb: u64 = 0 }
+pub struct Link {
+    pub handle: u64
+    /// WinUSB's own handle.
+    pub usb: u64 = 0
+}
 
 pub shareable service Usb {
     /// `.None` if no Vocaster One is plugged in.

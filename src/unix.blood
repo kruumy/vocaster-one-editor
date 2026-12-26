@@ -1,0 +1,57 @@
+/// Talks to the Vocaster on macOS and Linux. The system calls are in `native/`, behind `usb.h`.
+namespace vocaster
+
+@target(os = "macos", os = "linux")
+pub shareable extern service NativeUsb {
+    fn open(mut handle: u64) -> i32 = "vocaster_usb_open";
+    fn send(handle: u64, request: u8, data: [u8]) -> i32 = "vocaster_usb_send";
+    fn receive(handle: u64, request: u8, mut data: [u8]) -> i32 = "vocaster_usb_receive";
+    fn notification(handle: u64, mut data: [u8]) -> i32 = "vocaster_usb_notification";
+    fn close(handle: u64) = "vocaster_usb_close";
+}
+
+// As in usb.h.
+priv const USB_BUSY: i32 = -10001
+priv const USB_DENIED: i32 = -10002
+priv const USB_MIXER_DRIVER: i32 = -10003
+
+priv fn usb_failure(action: str, code: i32) -> DeviceError {
+    let reason = match code {
+        USB_BUSY => "another program is using it. Close Vocaster Hub and any other editor"
+        USB_DENIED => "you aren't allowed to use it. Install the udev rule, as the README's Linux section describes"
+        USB_MIXER_DRIVER => "Linux's own Vocaster mixer is using it. Turn that off, as the README's Linux section describes"
+        _ => "USB error $code"
+    }
+    DeviceError { message: "$action: $reason" }
+}
+
+pub layer Usb.Native: Usb needs { NativeUsb } {
+    fn open() -> Option<Link> fails { DeviceError } {
+        let handle: u64 = 0
+        let status = NativeUsb.open(mut handle)
+        if status < 0 { fail usb_failure("Can't open the Vocaster", status) }
+        if status == 0 { .None } else { .Some(Link { handle }) }
+    }
+
+    fn send(link: Link, request: u8, data: [u8]) fails { DeviceError } {
+        let status = NativeUsb.send(link.handle, request, data)
+        if status < 0 { fail usb_failure("Can't write to the Vocaster", status) }
+    }
+
+    fn receive(link: Link, request: u8, size: u64) -> Vec<u8> fails { DeviceError } {
+        let data = Vec.filled<u8>(size, 0)
+        let done = NativeUsb.receive(link.handle, request, mut data)
+        if done < 0 { fail usb_failure("Can't read from the Vocaster", done) }
+        data.truncate(done.to_u64())
+        data
+    }
+
+    fn notification(link: Link) -> Option<u32> fails { DeviceError } {
+        let packet = Vec.filled<u8>(64, 0)
+        let done = NativeUsb.notification(link.handle, mut packet)
+        if done < 0 { fail usb_failure("Can't read from the Vocaster", done) }
+        if done == 0 { .None } else { .Some(std.bytes.load_u32_le(packet, 0)) }
+    }
+
+    fn close(link: Link) { NativeUsb.close(link.handle) }
+}

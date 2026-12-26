@@ -229,7 +229,7 @@ pub layer Usb.Simulated: Usb, Simulator needs { std.sys.Clock } {
 
     fn open() -> Option<Link> fails { DeviceError } {
         let plugged = std.sync.Shared.with_mutex(fake) { mut f => f.plugged }
-        if plugged { .Some(Link { file: 1 }) } else { .None }
+        if plugged { .Some(Link { handle: 1 }) } else { .None }
     }
 
     fn send(link: Link, request: u8, data: [u8]) fails { DeviceError } {

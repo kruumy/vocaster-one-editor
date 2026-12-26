@@ -1,0 +1,2 @@
+# Lets whoever is logged in at this computer use the Vocaster One's control interface.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1235", ATTR{idProduct}=="8216", TAG+="uaccess"
