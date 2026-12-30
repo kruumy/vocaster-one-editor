@@ -1,7 +1,7 @@
 /// A pretend Vocaster One for tests and for trying the editor without the hardware.
 namespace vocaster
 
-pub service Simulator {
+pub shareable service Simulator {
     fn plug(in_place: bool)
     /// How often the settings were stored in flash.
     fn saves() -> u64
@@ -15,6 +15,10 @@ pub service Simulator {
     /// Gives each mix this many inputs, as other firmware does.
     fn resize_mixes(inputs: u64)
     fn mixes() -> Vec<Vec<u16>>
+    fn driver() -> Driver
+    fn set_driver(driver: Driver)
+    /// The source of each USB capture channel.
+    fn captured() -> Vec<u32>
 }
 
 priv const MEMORY: u64 = 512
@@ -32,6 +36,7 @@ priv const PLACEHOLDER_GAIN: i32 = 9
 
 priv struct Fake {
     plugged: bool = true
+    driver: Driver = Driver { buffer: 192, safe_mode: true, shown: 1, round_trip: 926 }
     hung: bool = false
     memory: Vec<u8> = Vec.filled<u8>(MEMORY, 0)
     mixes: Vec<Vec<u16>> = []
@@ -90,7 +95,10 @@ priv fn new_fake() -> Fake {
         if factory.settings.lookup(setting) is .Some(values) { f.write(setting, values) }
     }
     f.mixes = factory.mixes.clone()
-    for destination in DESTINATIONS { f.routes.push((capture_source(destination) ?? 0) << 12 | destination) }
+    for destination in DESTINATIONS {
+        let source: u32 = match capture_channel(destination) { .Some(channel) => CAPTURE[channel].1, .None => 0 }
+        f.routes.push(source << 12 | destination)
+    }
     f
 }
 
@@ -224,12 +232,11 @@ priv fn Fake.handle(mut f: Fake, packet: [u8]) {
     f.notices.push(ACK)
 }
 
-pub layer Usb.Simulated: Usb, Simulator needs { std.sys.Clock } {
+pub layer Wire.Simulated: Wire, Simulator needs { std.sys.Clock } {
     let fake: std.sync.Shared<std.sync.Mutex<Fake>> = std.sync.Shared.new_mutex<Fake>(new_fake())
 
     fn open() -> Option<Link> fails { DeviceError } {
-        let plugged = std.sync.Shared.with_mutex(fake) { mut f => f.plugged }
-        if plugged { .Some(Link { handle: 1 }) } else { .None }
+        std.sync.Shared.with_mutex(fake) { mut f => if f.plugged { .Some(Link { handle: 1 }) } else { .None } }
     }
 
     fn send(link: Link, request: u8, data: [u8]) fails { DeviceError } {
@@ -278,4 +285,45 @@ pub layer Usb.Simulated: Usb, Simulator needs { std.sys.Clock } {
     }
 
     fn mixes() -> Vec<Vec<u16>> { std.sync.Shared.with_mutex(fake) { mut f => f.mixes.clone() } }
+
+    fn driver() -> Driver { std.sync.Shared.with_mutex(fake) { mut f => f.driver } }
+
+    fn set_driver(driver: Driver) { std.sync.Shared.with_mutex(fake) { mut f => f.driver = driver } }
+
+    fn captured() -> Vec<u32> {
+        std.sync.Shared.with_mutex(fake) { mut f =>
+            let sources: Vec<u32> = []
+            for channel in CAPTURE {
+                for entry in f.routes { if entry & 0xFFF == channel.0 { sources.push(entry >> 12) } }
+            }
+            sources
+        }
+    }
+}
+
+/// The simulated device behind something like Focusrite's driver: its settings, and one stereo input for PC apps.
+pub layer Usb.Driven: Usb needs { Wire, Simulator } {
+    fn open() -> Option<Link> fails { DeviceError } {
+        let .Some(link) = open_wire()? else { return .None }
+        .Some(Link { heard: 2, ..link })
+    }
+
+    fn ask(link: Link, sequence: u16, command: u32, payload: [u8], size: u64) -> Vec<u8> fails { DeviceError } {
+        ask_wire(link, sequence, command, payload, size)?
+    }
+
+    fn read_driver(link: Link) -> Option<Driver> fails { DeviceError } { .Some(Simulator.driver()) }
+
+    fn write_driver(link: Link, driver: Driver) fails { DeviceError } {
+        Simulator.set_driver(Driver { round_trip: 2 * driver.buffer + 542, ..driver })
+    }
+
+    fn measure_latency(link: Link) -> f64 fails { Rejected } {
+        for source in Simulator.captured() {
+            if source != 0x600 { fail Rejected { message: "The tracks don't carry loopback 1" } }
+        }
+        25.0
+    }
+
+    fn close(link: Link) { Wire.close(link) }
 }

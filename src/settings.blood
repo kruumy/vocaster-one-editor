@@ -119,12 +119,32 @@ pub fn valid_mix(gains: [u16]) -> bool {
     true
 }
 
+/// How Focusrite's Windows driver treats the device. These are kept on the PC, not in the device.
+@derive(Copy, Eq, Show)
+pub struct Driver {
+    /// Samples per block.
+    pub buffer: u32
+    /// More delay for fewer dropouts.
+    pub safe_mode: bool
+    /// Which tracks Windows shows, as bits. It always shows the first.
+    pub shown: u32
+    /// Samples from input to output and back, as the driver reports it.
+    pub round_trip: u32
+}
+
+/// The Vocaster One only runs at 48 kHz.
+pub fn Driver.delay_text(d: Driver) -> str { "${std.text.fmt_f64_fixed(d.round_trip.to_f64() / 48.0, 1)} ms" }
+
 pub struct State {
     pub firmware: u32 = 0
     pub settings: Map<Setting, Vec<i32>> = Map.new()
     pub mixes: Vec<Vec<u16>> = []
-    /// `.None` if this firmware's routing is unknown.
-    pub mic_only: Option<bool> = .None
+    /// The source of each USB capture channel, or empty if this firmware's routing is unknown.
+    pub tracks: Vec<u32> = []
+    /// How many capture channels are PC apps' usual input, from the first.
+    pub heard: u64 = 8
+    /// `.None` without Focusrite's driver.
+    pub driver: Option<Driver> = .None
 }
 
 pub fn State.values(s: State, key: Setting) -> Vec<i32> {

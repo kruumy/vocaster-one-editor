@@ -5,6 +5,9 @@ priv const GAP: f32 = 10.0
 priv const PAD: f32 = 16.0
 priv const HEADER_H: f32 = 48.0
 priv const DEVICE_H: f32 = 96.0
+priv const TRACKS_H: f32 = 222.0
+/// What the tracks card grows by when it's narrow, for its second rows.
+priv const TRACKS_WRAP_H: f32 = 152.0
 priv const TOP_H: f32 = 296.0
 priv const BOTTOM_H: f32 = 360.0
 priv const LEFT_MIN_W: f32 = 520.0
@@ -161,18 +164,23 @@ priv fn draw_missing(app: App, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_question(question: Question, mut v: ui.View<Msg>) {
-    let title = match question { .Phantom => "Turn on 48V phantom power?", .Reset => "Reset to defaults?" }
+    let title = match question {
+        .Phantom => "Turn on 48V phantom power?"
+        .Reset => "Reset to defaults?"
+        .Latency => "Measure the latency?"
+    }
     let text = match question {
         .Phantom => "It can damage some ribbon microphones."
         .Reset => "This replaces every setting. To keep the current ones, close the editor and run \"vocaster export FILE\" first."
+        .Latency => "For three seconds, PC apps get quiet clicks instead of your mic. Stop calls, streams and monitoring first."
     }
-    let yes = match question { .Phantom => "Turn on 48V", .Reset => "Reset" }
+    let yes = match question { .Phantom => "Turn on 48V", .Reset => "Reset", .Latency => "Measure" }
     ui.kit.dialog(mut v, "question", true, title, DARK, .Answer(false)) { mut v =>
         words(mut v, "text", text, 13.0, ui.FACE_REGULAR, dim())
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
             fill(mut v, "gap")
             chip(mut v, "no", "Cancel", false, .Plain, .Hug, .Answer(false))
-            chip(mut v, "yes", yes, true, .Danger, .Hug, .Answer(true))
+            chip(mut v, "yes", yes, true, if question is .Latency { .Plain } else { .Danger }, .Hug, .Answer(true))
         }
     }
 }
@@ -182,7 +190,7 @@ priv fn draw_editor(app: App, mut v: ui.View<Msg>) {
     let wide = inner >= WIDE
     let left = if wide { std.num.max(LEFT_MIN_W, inner * 5.0 / 12.0) } else { inner }
     let right = if wide { inner - left - GAP } else { inner }
-    let room = v.vp().h - HEADER_H - DEVICE_H - TOP_H - HEADING_H - 3.0 * GAP - 2.0
+    let room = v.vp().h - HEADER_H - DEVICE_H - TRACKS_H - TOP_H - HEADING_H - 3.0 * GAP - 2.0
     let bottom = if wide { std.num.max(BOTTOM_H, room) } else { BOTTOM_H }
     v.scroll("editor", ui.Box { h: .Fill, gap: GAP }) { mut v =>
         if wide {
@@ -195,6 +203,7 @@ priv fn draw_editor(app: App, mut v: ui.View<Msg>) {
             draw_mixer(app, mut v, right)
         }
         draw_enhance(app, mut v, left, right, wide, bottom)
+        draw_tracks(app, mut v, inner)
         draw_device(app, mut v, inner)
     }
 }
@@ -655,15 +664,104 @@ priv fn draw_band(app: App, mut v: ui.View<Msg>, band: u64, w: f32) {
     }
 }
 
+// --- Tracks to the PC ---
+
+/// Each change restarts the driver's stream, so these are clicked rather than dragged. The command line takes any size.
+priv const BUFFERS: [f64; 8] = [16.0, 32.0, 64.0, 128.0, 192.0, 256.0, 512.0, 1024.0]
+
+/// What the Vocaster sends the PC, and how Focusrite's driver passes it on. Without that driver its controls are disabled.
+priv fn draw_tracks(app: App, mut v: ui.View<Msg>, w: f32) {
+    let state = app.session.edit.state
+    let inner = w - 2.0 * PAD
+    let driven = state.driver.is_some()
+    let wide = w >= WIDE
+    let rows: u64 = if wide { 1 } else { 2 }
+    card(mut v, "tracks", w, TRACKS_H - GAP + if wide { 0.0 } else { TRACKS_WRAP_H }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            words(mut v, "title", "Tracks to the PC", 16.0, ui.FACE_BOLD, ink())
+            fill(mut v, "gap")
+            if !state.tracks.is_empty() { toggle(mut v, "mic", "Only the mic to PC apps", state, .MicOnly, 240.0) }
+        }
+        if state.tracks.is_empty() {
+            words(mut v, "unsupported", "This firmware uses a routing layout the editor doesn't know.", 13.0, ui.FACE_REGULAR, dim())
+        } else {
+            let across = vocaster.TRACK_COUNT / rows
+            let each = (inner - 8.0 * (across - 1).to_f32()) / across.to_f32()
+            for row in 0..rows {
+                v.row("list $row", ui.Box { gap: 8.0 }) { mut v =>
+                    for track in row * across..(row + 1) * across { draw_track(app, mut v, track, each) }
+                }
+            }
+            let some = vocaster.SOURCES.len() / rows
+            for row in 0..rows {
+                v.row("sources $row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if row == 0 { words(mut v, "label", "Track ${app.track + 1} carries", 13.0, ui.FACE_REGULAR, dim()) }
+                    for i in row * some..(row + 1) * some {
+                        let source = vocaster.SOURCES[i]
+                        let label = source.label()
+                        chip(mut v, label.id, label.name, state.track_source(app.track) == .Some(source), .Plain, .Fill, .Carry(source))
+                    }
+                }
+            }
+        }
+        v.row("buffer", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+            words(mut v, "label", if driven { "Buffer: ${state.knob_text(.Buffer)}" } else { "Buffer" }, 13.0, ui.FACE_REGULAR, dim())
+            v.row("sizes", ui.Box { w: if wide { fixed(inner * 0.42) } else { .Fill }, gap: 6.0 }) { mut v =>
+                for size in BUFFERS {
+                    let on = state.knob_value(.Buffer) == size
+                    chip(mut v, "${size.to_i64()}", "${size.to_i64()}", on, .Plain, .Fill, .Set { knob: .Buffer, value: size }, !driven)
+                }
+            }
+            if wide { draw_delay(app, mut v) }
+        }
+        if !wide { v.row("delay", ui.Box { gap: 18.0, align: .Center }) { mut v => draw_delay(app, mut v) } }
+    }
+}
+
+/// The safe mode switch, and the delay it and the buffer add up to.
+priv fn draw_delay(app: App, mut v: ui.View<Msg>) {
+    let state = app.session.edit.state
+    toggle(mut v, "safe", "Safe mode", state, .SafeMode, 170.0, state.driver.is_none())
+    let note = if state.driver is .Some(driver) { "${driver.delay_text()} in the driver" } else { "Needs Focusrite's driver" }
+    words(mut v, "note", note, 13.0, ui.FACE_REGULAR, dim())
+    fill(mut v, "gap")
+    if std.os.target() is .Windows && !state.tracks.is_empty() {
+        let label = if app.session.latency is .Some(ms) { "${std.text.fmt_f64_fixed(ms, 1)} ms measured" } else { "Measure latency" }
+        chip(mut v, "measure", label, false, .Plain, .Hug, .Ask(.Latency), app.is_auto_gaining())
+    }
+}
+
+priv fn draw_track(app: App, mut v: ui.View<Msg>, track: u64, w: f32) {
+    let state = app.session.edit.state
+    let shown = state.is_shown(track)
+    v.col("track ${track + 1}", ui.Box { w: fixed(w), gap: 6.0 }) { mut v =>
+        v.row("line", ui.Box { gap: 6.0 }) { mut v =>
+            chip(mut v, "pick", "${track + 1}: ${state.track_name(track)}", app.track == track, .Plain, .Fill, .PickTrack(track))
+            let fixed_choice = state.driver.is_none() || track == 0
+            chip(mut v, "show", if shown { "Shown" } else { "Hidden" }, shown, .Plain, fixed(70.0), .ShowTrack { track, on: !shown }, fixed_choice)
+        }
+        v.stack("meters", ui.Box { w: fixed(w), h: fixed(14.0) }) { mut v =>
+            let meters = state.track_meters(track)
+            for i in 0..meters.len() {
+                let level = app.levels[meters[i]]
+                let y = 8.0 * i.to_f32()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w, h: 5.0 }, fill: rgb(0x2a2a2d), radius: 2.5 })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y, w: w * (1.0 + level / 60.0).to_f32(), h: 5.0 }, fill: meter_color(level), radius: 2.5
+                })
+            }
+        }
+    }
+}
+
 // --- Device ---
 
 priv fn draw_device(app: App, mut v: ui.View<Msg>, w: f32) {
     let state = app.session.edit.state
-    let each = (w - 2.0 * PAD - 24.0) / 4.0
+    let each = (w - 2.0 * PAD - 16.0) / 3.0
     card(mut v, "device", w, DEVICE_H - GAP) { mut v =>
         words(mut v, "title", "Device", 16.0, ui.FACE_BOLD, ink())
         v.row("switches", ui.Box { gap: 8.0 }) { mut v =>
-            if state.mic_only.is_some() { toggle(mut v, "mic", "Only the mic to PC apps", state, .MicOnly, each) }
             toggle(mut v, "speakers", "Mute speakers", state, .SpeakerMute, each)
             toggle(mut v, "persist", "Keep 48V after power-off", state, .PhantomPersist, each)
             toggle(mut v, "disk", "Show welcome disk", state, .WelcomeDisk, each)

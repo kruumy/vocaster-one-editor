@@ -1,4 +1,4 @@
-/// Finds the Vocaster on Windows and talks to it through WinUSB.
+/// Finds the Vocaster on Windows and talks to it through WinUSB, or through Focusrite's driver if that's installed.
 /// Every buffer is a checked slice, so nothing here needs `std.Unsafe`.
 namespace vocaster
 
@@ -21,6 +21,8 @@ pub shareable extern service CfgMgr {
 pub shareable extern service Kernel32 {
     fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64
         = "CreateFileW";
+    fn device_control(handle: u64, code: u32, @ptr request: [u8], request_size: u32, @ptr mut reply: [u8], reply_size: u32,
+        mut done: u32, overlapped: u64) -> i32 = "DeviceIoControl";
     fn close_handle(handle: u64) -> i32 = "CloseHandle";
     fn last_error() -> u32 = "GetLastError";
     fn console_users(@ptr mut ids: [u32], size: u32) -> u32 = "GetConsoleProcessList";
@@ -45,13 +47,21 @@ pub shareable extern service User32 {
     fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW";
 }
 
-pub bundle Foreign = { CfgMgr, Kernel32, WinUsb, User32 }
+@target(os: "windows")
+pub shareable extern service Audio {
+    /// In `native/latency_win.c`.
+    fn measure(mut ms: f64) -> i32 = "vocaster_latency_measure";
+}
 
-priv const HARDWARE_ID: str = r"USB\VID_1235&PID_8216&MI_03"
+pub bundle Foreign = { CfgMgr, Kernel32, WinUsb, User32, Audio }
+
+priv const VOCASTER: str = r"USB\VID_1235&PID_8216"
+priv const CONTROL_INTERFACE: str = r"USB\VID_1235&PID_8216&MI_03"
 priv const INTERFACE: u16 = 3
 priv const NOTIFY_PIPE: u8 = 0x83
 priv const PIPES: [u8; 2] = [0, NOTIFY_PIPE]
 priv const PRESENT_BY_ENUMERATOR: u32 = 0x101
+priv const PRESENT_BY_SERVICE: u32 = 0x102
 /// DEVPKEY_Device_PDOName
 priv const OBJECT_NAME: PropertyKey = PropertyKey { a: 0xa45c254e, b: 0xdf1c, c: 0x4efd, d: 0xd1672080, e: 0xe050a846, id: 16 }
 priv const READ_WRITE: u32 = 0xC0000000
@@ -62,8 +72,14 @@ priv const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
 priv const TRANSFER_TIMEOUT: u32 = 3
 priv const TIMEOUT_MS: u32 = 1000
 priv const ERROR_ACCESS_DENIED: u32 = 5
+priv const ERROR_BUSY: u32 = 170
 priv const ERROR_TIMEOUT: u32 = 121
 priv const ICON_ERROR: u32 = 0x10
+// As in latency_win.c.
+priv const NO_AUDIO_DEVICE: i32 = 0
+priv const MEASURED: i32 = 1
+priv const NOT_HEARD: i32 = 2
+priv const ODD_FORMAT: i32 = 3
 
 /// Closes the empty console Windows opens when the program is double-clicked.
 pub fn drop_own_console() needs { Kernel32 } {
@@ -84,13 +100,13 @@ priv fn text(units: [u16]) -> str {
     std.sys.utf16_slice_to_utf8(units[..end]) ?? ""
 }
 
-/// The kernel object name of the control interface.
-priv fn find() -> Option<str> needs { CfgMgr } {
-    let filter = std.sys.utf8_to_utf16_nul(HARDWARE_ID)
+/// The kernel object name of the first device that matches.
+priv fn object_name(pattern: str, flags: u32) -> Option<str> needs { CfgMgr } {
+    let filter = std.sys.utf8_to_utf16_nul(pattern)
     let size: u32 = 0
-    if CfgMgr.list_size(mut size, filter, PRESENT_BY_ENUMERATOR) != 0 || size < 2 { return .None }
+    if CfgMgr.list_size(mut size, filter, flags) != 0 || size < 2 { return .None }
     let ids = Vec.filled<u16>(size.to_u64(), 0)
-    if CfgMgr.list(filter, mut ids, size, PRESENT_BY_ENUMERATOR) != 0 || ids[0] == 0 { return .None }
+    if CfgMgr.list(filter, mut ids, size, flags) != 0 || ids[0] == 0 { return .None }
     let node: u32 = 0
     if CfgMgr.locate(mut node, ids, 0) != 0 { return .None }
     let name = Vec.filled<u16>(256, 0)
@@ -102,7 +118,7 @@ priv fn find() -> Option<str> needs { CfgMgr } {
 
 priv fn failure(action: str) -> DeviceError needs { Kernel32 } {
     let code = Kernel32.last_error()
-    let reason = if code == ERROR_ACCESS_DENIED {
+    let reason = if code == ERROR_ACCESS_DENIED || code == ERROR_BUSY {
         "another program is using it. Close Vocaster Hub and any other editor"
     } else {
         "Windows error $code"
@@ -110,11 +126,16 @@ priv fn failure(action: str) -> DeviceError needs { Kernel32 } {
     DeviceError { message: "$action: $reason" }
 }
 
+priv fn open_object(name: str, share: u32, flags: u32) -> u64 needs { Kernel32 } fails { DeviceError } {
+    let path = std.sys.utf8_to_utf16_nul("\\\\?\\GLOBALROOT$name")
+    let file = Kernel32.create_file(path, READ_WRITE, share, 0, OPEN_EXISTING, flags, 0)
+    if file == INVALID_HANDLE { fail failure("Can't open the Vocaster") }
+    file
+}
+
 priv fn connect(name: str) -> Link needs { Kernel32, WinUsb } fails { DeviceError } {
     // The Vocaster registers no device-interface GUID, so it has no \\?\usb#... path.
-    let path = std.sys.utf8_to_utf16_nul("\\\\?\\GLOBALROOT$name")
-    let file = Kernel32.create_file(path, READ_WRITE, SHARE_READ_WRITE, 0, OPEN_EXISTING, OVERLAPPED, 0)
-    if file == INVALID_HANDLE { fail failure("Can't open the Vocaster") }
+    let file = open_object(name, SHARE_READ_WRITE, OVERLAPPED)?
     let link = Link { handle: file }
     if WinUsb.initialize(file, mut link.usb) == 0 {
         let error = failure("Can't open the Vocaster")
@@ -136,9 +157,9 @@ priv fn disconnect(link: Link) needs { Kernel32, WinUsb } {
     let _ = Kernel32.close_handle(link.handle)
 }
 
-pub layer Usb.WinUsb: Usb needs { CfgMgr, Kernel32, WinUsb } {
+pub layer Wire.WinUsb: Wire needs { CfgMgr, Kernel32, WinUsb } {
     fn open() -> Option<Link> fails { DeviceError } {
-        let .Some(name) = find() else { return .None }
+        let .Some(name) = object_name(CONTROL_INTERFACE, PRESENT_BY_ENUMERATOR) else { return .None }
         .Some(connect(name)?)
     }
 
@@ -172,4 +193,43 @@ pub layer Usb.WinUsb: Usb needs { CfgMgr, Kernel32, WinUsb } {
     }
 
     fn close(link: Link) { disconnect(link) }
+}
+
+/// Focusrite's driver replaces the interface WinUSB uses, so at most one of the two has the Vocaster.
+/// That driver doesn't say what its devices are, but Windows does.
+pub layer Usb.Windows: Usb needs { CfgMgr, Kernel32, Audio, Wire } {
+    fn open() -> Option<Link> fails { DeviceError } {
+        if open_wire()? is .Some(link) { return .Some(link) }
+        if object_name(VOCASTER, PRESENT_BY_ENUMERATOR).is_none() { return .None }
+        let .Some(name) = find_driver() else { return .None }
+        open_driver(name)?
+    }
+
+    fn ask(link: Link, sequence: u16, command: u32, payload: [u8], size: u64) -> Vec<u8> fails { DeviceError } {
+        if link.driver_id != 0 { return ask_driver(link, command, payload, size)? }
+        ask_wire(link, sequence, command, payload, size)?
+    }
+
+    fn read_driver(link: Link) -> Option<Driver> fails { DeviceError } {
+        if link.driver_id == 0 { .None } else { .Some(driver_state(link)?) }
+    }
+
+    fn write_driver(link: Link, driver: Driver) fails { DeviceError } {
+        if link.driver_id != 0 { change_driver(link, driver)? }
+    }
+
+    fn measure_latency(link: Link) -> f64 fails { Rejected } {
+        let ms: f64 = 0.0
+        let status = Audio.measure(mut ms)
+        if status == MEASURED { return ms }
+        let reason = match status {
+            NO_AUDIO_DEVICE => "Windows shows no Vocaster speakers or microphone"
+            NOT_HEARD => "the clicks didn't come back. Unmute the Vocaster in Windows, stop other sound and try again"
+            ODD_FORMAT => "Windows uses different formats for its speakers and microphone"
+            _ => "Windows error $status. A program may have the Vocaster to itself"
+        }
+        fail Rejected { message: "Can't measure the latency: $reason" }
+    }
+
+    fn close(link: Link) { if link.driver_id != 0 { close_driver(link) } else { Wire.close(link) } }
 }

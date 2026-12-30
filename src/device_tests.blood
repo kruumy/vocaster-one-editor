@@ -20,13 +20,13 @@ priv fn Session.run(mut s: Session, steps: u64) needs { Usb, std.sys.Clock } {
 }
 
 test "reads the factory state" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let state = d.read_state()?
         assert state.firmware == 1749
         assert state.value(.Gain) == 35
         assert state.values(.MixerLevels) == [-3, -3, 0, 0, 0, 0, 0, 0]
-        assert state.mic_only == .Some(false)
+        assert state.mic_only() == .Some(false)
         assert state.mixer_supported()
         assert state.strip(.Mic) == Strip { level: -3.0, muted: false }
         assert state.high_pass() == .Some(80.0)
@@ -36,7 +36,7 @@ test "reads the factory state" {
 }
 
 test "changes reach the device" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let e = edit_of(mut d)?
         e.set_value(.Gain, 51)
@@ -60,11 +60,11 @@ test "changes reach the device" {
         assert state.strip(.Loopback1) == Strip { level: -12.0, muted: false }
         assert state.strip(.Aux) == Strip { level: -6.0, muted: true }
         assert state.mixes[0][1] == 0
-        assert state.mic_only == .Some(true)
+        assert state.mic_only() == .Some(true)
         assert state.speakers_muted()
         e.set_mic_only(false)
         e.flush(mut d)?
-        assert d.read_state()?.mic_only == .Some(false)
+        assert d.read_state()?.mic_only() == .Some(false)
     }
 }
 
@@ -83,7 +83,7 @@ test "refuses values that could hurt" {
     assert Setting.Compressor.accepts(compressor)
     compressor[2] = 0
     assert !Setting.Compressor.accepts(compressor)
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let refused = try { d.write_setting(.Gain, [71])? } catch { Rejected { .. } => true, DeviceError { .. } => false }
         assert refused
@@ -114,7 +114,7 @@ test "every slider position the editor offers is accepted" {
 }
 
 test "session follows the hardware and saves once, late" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         assert s.connected()
         assert s.edit.state.value(.Gain) == 35
@@ -139,7 +139,7 @@ test "session follows the hardware and saves once, late" {
 }
 
 test "closing stores unsaved changes" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.set_value(.AutoGainTarget, 12)
         s.close(6 * SECOND)?
@@ -149,7 +149,7 @@ test "closing stores unsaved changes" {
 }
 
 test "session reconnects, and still saves what it sent before" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.apply_preset(.Warm)
         s.tick(1)
@@ -170,7 +170,7 @@ test "session reconnects, and still saves what it sent before" {
 }
 
 test "a silent device is dropped" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         Simulator.hang()
         s.tick(1)
@@ -182,7 +182,7 @@ test "a silent device is dropped" {
 }
 
 test "Enhance and its parts follow the button on the unit" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         let presses: [bool; 4] = [false, true, false, true]
         for on in presses {
@@ -197,7 +197,7 @@ test "Enhance and its parts follow the button on the unit" {
 }
 
 test "the parts of Enhance stay off while it's off" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.switch(.Enhance, false)
         assert !s.edit.state.is_on(.EqOn) && !s.edit.state.compressor().enabled
@@ -212,7 +212,7 @@ test "the parts of Enhance stay off while it's off" {
 }
 
 test "auto gain stores only the gain it settles on" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.switch(.AutoGain, true)
         s.run(190)
@@ -227,7 +227,7 @@ test "auto gain stores only the gain it settles on" {
 }
 
 test "closing cancels auto gain" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.switch(.AutoGain, true)
         s.tick(1)
@@ -240,7 +240,7 @@ test "closing cancels auto gain" {
 }
 
 test "settings files round-trip" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let e = edit_of(mut d)?
         e.apply_preset(.Bright)
@@ -265,6 +265,8 @@ test "bad settings files are refused whole" {
     assert !refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [35]}}"#)
     assert refused("nope")
     assert refused("[]")
+    assert refused(r#"{"device": "Vocaster One", "settings": {}, "tracks": [774, 774, 0, 0, 0, 0, 0, 99]}"#)
+    assert refused(r#"{"device": "Vocaster One", "settings": {}, "tracks": [774]}"#)
     assert refused(r#"{"device": "Vocaster Two", "settings": {}}"#)
     assert refused(r#"{"device": "Vocaster One", "settings": []}"#)
     assert refused(r#"{"device": "Vocaster One", "settings": {"preampGainStage": [71]}}"#)
@@ -285,7 +287,7 @@ test "phantom power is noticed in a file" {
 }
 
 test "the loudest mixer level can be unmuted" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let e = edit_of(mut d)?
         e.set_strip(.Aux, Strip { level: 12.0, muted: true })
@@ -297,7 +299,7 @@ test "the loudest mixer level can be unmuted" {
 }
 
 test "a refused change doesn't hold up the others" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let s = connected()
         s.edit.set_value(.Gain, 71)
         s.edit.set_value(.AutoGainTarget, 12)
@@ -317,7 +319,7 @@ test "a refused change doesn't hold up the others" {
 }
 
 test "a part of Enhance that a file turns off stays off" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         let .Some(d) = Device.open()? else { assert false; return }
         let e = edit_of(mut d)?
         e.switch(.Enhance, false)
@@ -334,7 +336,7 @@ test "a part of Enhance that a file turns off stays off" {
 }
 
 test "an unknown mixer is left out of settings files and left alone" {
-    provide { std.sys.Clock.Test, Usb.Simulated } {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
         Simulator.resize_mixes(9)
         let .Some(d) = Device.open()? else { assert false; return }
         let e = edit_of(mut d)?
@@ -346,5 +348,132 @@ test "an unknown mixer is left out of settings files and left alone" {
         let before = Simulator.mixes()
         e.flush(mut d)?
         assert Simulator.mixes() == before
+    }
+}
+
+test "sends only the mic to the channels PC apps get" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let usual = Simulator.captured()
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        e.set_mic_only(true)
+        e.flush(mut d)?
+        assert d.read_state()?.mic_only() == .Some(true)
+        let sources = Simulator.captured()
+        assert sources[0] == 0x306
+        assert sources[1] == 0x306
+        assert sources.slice(2, 8) == usual.slice(2, 8)
+        e.set_mic_only(false)
+        e.flush(mut d)?
+        assert d.read_state()?.mic_only() == .Some(false)
+        assert Simulator.captured() == usual
+    }
+}
+
+test "tracks carry what they're told, and stay in settings files" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        assert [e.state.track_name(i) for i in 0..TRACK_COUNT] == ["Mic L, Aux R", "Loopback 1", "Loopback 2", "Show mix"]
+        assert [e.state.is_shown(i) for i in 0..TRACK_COUNT] == [true, false, false, false]
+        for source in SOURCES {
+            e.set_track(2, source)
+            e.flush(mut d)?
+            assert d.read_state()?.track_source(2) == .Some(source)
+        }
+        e.set_track(2, .RawMic)
+        e.set_mic_only(true)
+        e.show_track(3, true)
+        e.show_track(0, false)
+        e.flush(mut d)?
+        assert Simulator.driver().shown == 0b1001
+        let state = d.read_state()?
+        assert state.track_source(0) == .Some(.Mic)
+        assert state.track_source(2) == .Some(.RawMic)
+        assert state.track_meters(0) == [0, 0]
+        assert state.track_meters(1) == [2, 3]
+
+        let text = SettingsFile.of(state).to_json()
+        e.load(SettingsFile.parse(DEFAULTS)?)
+        e.flush(mut d)?
+        assert SettingsFile.of(d.read_state()?).to_json() == "$DEFAULTS\n"
+        e.load(SettingsFile.parse(text)?)
+        e.flush(mut d)?
+        assert SettingsFile.of(d.read_state()?).to_json() == text
+    }
+}
+
+test "driver settings reach the driver and nothing else" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        let file = SettingsFile.of(e.state).to_json()
+        e.set_knob(.Buffer, 64.0)
+        e.set_knob(.SafeMode, 0.0)
+        e.flush(mut d)?
+        assert !e.unsaved
+        assert Simulator.driver().buffer == 64
+        assert !Simulator.driver().safe_mode
+        assert Simulator.driver().shown == 1
+        assert e.state.driver == .Some(Simulator.driver())
+        assert SettingsFile.of(d.read_state()?).to_json() == file
+    }
+}
+
+test "without Focusrite's driver there are no driver settings" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let e = edit_of(mut d)?
+        assert !e.state.has_knob(.Buffer) && e.state.has_knob(.MicOnly)
+        e.set_knob(.Buffer, 64.0)
+        assert e.pending.is_empty()
+        e.show_track(1, false)
+        assert e.pending.is_empty()
+        for track in 0..TRACK_COUNT { assert e.state.is_shown(track) }
+    }
+}
+
+test "measuring latency puts the tracks back" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let s = connected()
+        s.edit.set_track(1, .RawMic)
+        s.measure_latency(1)
+        assert s.latency == .Some(25.0)
+        assert Simulator.captured() == [0x306, 0x081, 0x080, 0x080, 0x602, 0x603, 0x304, 0x305]
+    }
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Framed } {
+        let s = connected()
+        let before = Simulator.captured()
+        s.measure_latency(1)
+        assert s.connected() && s.latency.is_none()
+        assert s.refusal.contains("only be measured on Windows")
+        assert Simulator.captured() == before
+    }
+}
+
+test "a change refused before measuring latency is undone" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let s = connected()
+        let gain = s.edit.state.value(.Gain)
+        s.edit.set_value(.Gain, 71)
+        s.measure_latency(1)
+        assert s.connected() && s.latency.is_none() && !s.refusal.is_empty()
+        assert s.edit.state.value(.Gain) == gain
+    }
+}
+
+test "routing from other programs survives a settings file" {
+    provide { std.sys.Clock.Test, Wire.Simulated, Usb.Driven } {
+        let .Some(d) = Device.open()? else { assert false; return }
+        let custom: Vec<u32> = [0x306, 0x306, 0x302, 0x308, 0x600, 0x603, 0, 0x081]
+        d.write_tracks(custom)?
+        let e = edit_of(mut d)?
+        let file = SettingsFile.parse(SettingsFile.of(e.state).to_json())?
+        e.set_mic_only(false)
+        e.set_track(1, .Aux)
+        e.flush(mut d)?
+        e.load(file)
+        e.flush(mut d)?
+        assert Simulator.captured() == custom
     }
 }

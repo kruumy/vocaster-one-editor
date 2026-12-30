@@ -5,7 +5,7 @@ namespace vocaster.gui
 pub enum BandField { Freq, Gain, Q }
 
 @derive(Copy, Eq, Show)
-pub enum Question { Phantom, Reset }
+pub enum Question { Phantom, Reset, Latency }
 
 pub enum Msg {
     Tick
@@ -13,6 +13,10 @@ pub enum Msg {
     Level { channel: vocaster.Channel, level: f64 }
     MuteChannel(vocaster.Channel)
     Preset(vocaster.dsp.Preset)
+    PickTrack(u64)
+    /// What the picked track carries.
+    Carry(vocaster.Source)
+    ShowTrack { track: u64, on: bool }
     AutoGain
     /// The gain knob was dragged `up` points from where it was grabbed.
     GainDrag { grabbed: bool, up: f64 }
@@ -40,6 +44,8 @@ pub struct App {
     pub draft: Option<Draft> = .None
     pub question: Option<Question> = .None
     pub auto_gain_seen: bool = false
+    /// The track whose source is being chosen.
+    pub track: u64 = 0
     /// What each meter shows, in dB. It rises at once and falls smoothly.
     pub levels: Vec<f64> = Vec.filled<f64>(vocaster.METER_COUNT, vocaster.dsp.MIN_DB)
     /// The microphone's highest recent level, held long enough to read.
@@ -171,6 +177,7 @@ pub fn App.update(mut app: App, move msg: Msg, now: u64) needs { vocaster.Usb, s
                 app.question = .Some(.Phantom)
             } else if !busy {
                 app.session.edit.set_knob(knob, value)
+                if knob is .Buffer | .SafeMode { app.session.latency = .None }
             }
         }
         .Level { channel, level } => {
@@ -186,6 +193,9 @@ pub fn App.update(mut app: App, move msg: Msg, now: u64) needs { vocaster.Usb, s
             app.bands = preset.voice().bands
             app.decoded = app.session.edit.state.values(.Eq)
         }
+        .PickTrack(track) => app.track = track
+        .Carry(source) => app.session.edit.set_track(app.track, source)
+        .ShowTrack { track, on } => app.session.edit.show_track(track, on)
         .AutoGain => app.session.edit.toggle(.AutoGain)
         .GainDrag { grabbed, up } => {
             if app.is_auto_gaining() { return }
@@ -226,6 +236,7 @@ pub fn App.update(mut app: App, move msg: Msg, now: u64) needs { vocaster.Usb, s
                         app.session.edit.load(file)
                     }
                 }
+                .Some(.Latency) => app.session.measure_latency(now)
                 .None => {}
             }
         }

@@ -21,7 +21,7 @@ priv fn usb_failure(action: str, code: i32) -> DeviceError {
     DeviceError { message: "$action: $reason" }
 }
 
-pub layer Usb.Native: Usb needs { NativeUsb } {
+pub layer Wire.Native: Wire needs { NativeUsb } {
     fn open() -> Option<Link> fails { DeviceError } {
         let handle: u64 = 0
         let status = NativeUsb.open(mut handle)

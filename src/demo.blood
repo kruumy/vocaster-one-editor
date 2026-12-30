@@ -2,5 +2,5 @@
 namespace vocaster.demo
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { vocaster.Usb.Simulated, ui.WindowHost, std.tasks.PoolTasks } { vocaster.start(std.os.args()) }
+    provide { vocaster.Wire.Simulated, vocaster.Usb.Driven, ui.WindowHost, std.tasks.PoolTasks } { vocaster.start(std.os.args()) }
 }

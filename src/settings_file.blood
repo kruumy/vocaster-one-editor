@@ -7,6 +7,8 @@ pub struct SettingsFile {
     pub settings: Map<Setting, Vec<i32>> = Map.new()
     pub mixes: Vec<Vec<u16>> = []
     pub mic_only: Option<bool> = .None
+    /// The source of each USB capture channel, if `mic_only` doesn't say it all.
+    pub tracks: Vec<u32> = []
 }
 
 priv fn unusable(why: str) -> Rejected {
@@ -72,13 +74,22 @@ pub fn SettingsFile.parse(text: str) -> SettingsFile fails { Rejected } {
         .Some(.Bool { value }) => .Some(value)
         _ => fail unusable("micOnly is neither true nor false")
     }
+    if json.get_view("tracks") is .Some(tracks) {
+        let .Some(raw) = integers(tracks) else { fail unusable("tracks isn't a list of integers") }
+        for x in raw {
+            if x < 0 || x > 0xFFF { fail unusable("a track's source is unknown") }
+        }
+        file.tracks = [x.to_u32() for x in raw]
+        if !valid_tracks(file.tracks) { fail unusable("a track's source is unknown") }
+    }
     file
 }
 
 /// Leaves out the mixer if its layout is unknown.
 pub fn SettingsFile.of(state: State) -> SettingsFile {
     let mixer = state.mixer_supported()
-    let file = SettingsFile { mixes: if mixer { state.mixes.clone() } else { [] }, mic_only: state.mic_only }
+    let file = SettingsFile { mixes: if mixer { state.mixes.clone() } else { [] }, mic_only: state.mic_only() }
+    if state.tracks != state.usual_tracks(file.mic_only == .Some(true)) { file.tracks = state.tracks.clone() }
     for setting in SETTINGS {
         if !setting.spec().transient && (mixer || !setting.is_fader()) { file.settings.insert(setting, state.values(setting)) }
     }
@@ -100,6 +111,7 @@ pub fn SettingsFile.to_json(file: SettingsFile) -> str {
     let rows: Vec<str> = ["    ${list(mix)}" for mix in file.mixes]
     let mixes = if rows.is_empty() { "" } else { "  \"mixes\": [\n${std.text.join(rows, ",\n")}\n  ],\n" }
     let mic_only = match file.mic_only { .Some(on) => "$on", .None => "null" }
+    let tracks = if file.tracks.is_empty() { "" } else { ",\n  \"tracks\": ${list(file.tracks)}" }
     let settings_text = std.text.join(settings, ",\n")
     """
     {
@@ -107,7 +119,7 @@ pub fn SettingsFile.to_json(file: SettingsFile) -> str {
       "settings": {
     $settings_text
       },
-    $mixes  "micOnly": $mic_only
+    $mixes  "micOnly": $mic_only$tracks
     }
 
     """

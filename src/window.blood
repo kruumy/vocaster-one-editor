@@ -7,7 +7,7 @@ priv const TICK_MS: i64 = 33
 priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool
     needs { vocaster.Usb, ui.WindowHost, std.sys.Clock } {
     let spec = ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1240.0, 878.0), min: .Some(ui.app.Size.new(600.0, 480.0)) }
+        kind: .Standard { initial_size: ui.Size.new(1240.0, 1000.0), min: .Some(ui.Size.new(600.0, 480.0)) }
     }
     r.next(
         mut app,

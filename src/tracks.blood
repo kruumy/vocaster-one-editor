@@ -1,0 +1,122 @@
+/// The stereo tracks the Vocaster sends to the PC: what each carries, and which of them PC apps can record.
+namespace vocaster
+
+@derive(Copy, Eq, Show)
+pub enum Source { Mic, MicAndAux, Aux, RawMic, Loopback1, Loopback2, ShowMix, Nothing }
+
+pub const SOURCES: [Source; 8] = [.Mic, .MicAndAux, .Aux, .RawMic, .Loopback1, .Loopback2, .ShowMix, .Nothing]
+
+pub const TRACK_COUNT: u64 = 4
+
+pub struct SourceLabel {
+    /// For the command line.
+    pub id: str
+    pub name: str
+    /// Routing sources of the left and right channel.
+    pub routes: (u32, u32)
+}
+
+pub fn Source.label(s: Source) -> SourceLabel {
+    match s {
+        .Mic => SourceLabel { id: "mic", name: "Mic", routes: (MIC, MIC) }
+        .MicAndAux => SourceLabel { id: "mic-aux", name: "Mic L, Aux R", routes: (MIC, 0x081) }
+        .Aux => SourceLabel { id: "aux", name: "Aux", routes: (0x081, 0x081) }
+        .RawMic => SourceLabel { id: "raw-mic", name: "Raw mic", routes: (0x080, 0x080) }
+        .Loopback1 => SourceLabel { id: "loopback1", name: "Loopback 1", routes: (0x600, 0x601) }
+        .Loopback2 => SourceLabel { id: "loopback2", name: "Loopback 2", routes: (0x602, 0x603) }
+        .ShowMix => SourceLabel { id: "show-mix", name: "Show mix", routes: (0x304, 0x305) }
+        .Nothing => SourceLabel { id: "nothing", name: "Nothing", routes: (0, 0) }
+    }
+}
+
+/// The first and last of the device's routing sources: nothing, analogue, mixer and USB. `Source` offers the useful ones.
+priv const PORTS: [(u32, u32); 4] = [(0, 0), (0x080, 0x081), (0x300, 0x308), (0x600, 0x603)]
+
+priv fn is_port(route: u32) -> bool {
+    for ports in PORTS {
+        if route >= ports.0 && route <= ports.1 { return true }
+    }
+    false
+}
+
+pub fn valid_tracks(tracks: [u32]) -> bool {
+    if tracks.len() != CAPTURE.len() { return false }
+    for route in tracks {
+        if !is_port(route) { return false }
+    }
+    true
+}
+
+/// What a track carries, or `.None` for a combination the editor doesn't offer.
+pub fn State.track_source(s: State, track: u64) -> Option<Source> {
+    for source in SOURCES {
+        if source.label().routes == (s.tracks[2 * track], s.tracks[2 * track + 1]) { return .Some(source) }
+    }
+    .None
+}
+
+pub fn State.track_name(s: State, track: u64) -> str {
+    if s.track_source(track) is .Some(source) { source.label().name } else { "Custom" }
+}
+
+/// Whether PC apps can record a track. Only Focusrite's driver hides any.
+pub fn State.is_shown(s: State, track: u64) -> bool {
+    if s.driver is .Some(driver) { driver.shown >> track.to_u32() & 1 == 1 } else { true }
+}
+
+/// The left and right meters of a track. Channels fed by the mic after Enhance read zero, so those use the mic's own.
+pub fn State.track_meters(s: State, track: u64) -> Vec<u64> {
+    let meters: Vec<u64> = []
+    for channel in 2 * track..2 * track + 2 {
+        let meter: u64 = 0
+        for i in 0..METER_COUNT {
+            if s.tracks[channel] != MIC && DESTINATIONS[i] == CAPTURE[channel].0 { meter = i }
+        }
+        meters.push(meter)
+    }
+    meters
+}
+
+/// Whether every channel of PC apps' usual input carries the mic, or `.None` if the routing is unknown.
+pub fn State.mic_only(s: State) -> Option<bool> {
+    if s.tracks.is_empty() { return .None }
+    for channel in 0..s.heard {
+        if s.tracks[channel] != MIC { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// The sources the device starts with, or the mic on PC apps' usual input.
+pub fn State.usual_tracks(s: State, mic_only: bool) -> Vec<u32> {
+    [if mic_only && channel < s.heard { MIC } else { CAPTURE[channel].1 } for channel in 0..CAPTURE.len()]
+}
+
+pub fn Edit.set_tracks(mut e: Edit, move tracks: Vec<u32>) {
+    e.state.tracks = move tracks
+    e.touch(.Tracks)
+}
+
+/// Leaves the tracks that aren't PC apps' usual input alone.
+pub fn Edit.set_mic_only(mut e: Edit, on: bool) {
+    let tracks = e.state.usual_tracks(on)
+    for channel in e.state.heard..e.state.tracks.len() { tracks[channel] = e.state.tracks[channel] }
+    e.set_tracks(tracks)
+}
+
+pub fn Edit.set_track(mut e: Edit, track: u64, source: Source) {
+    if e.state.tracks.is_empty() { return }
+    let tracks = e.state.tracks.clone()
+    let routes = source.label().routes
+    tracks[2 * track] = routes.0
+    tracks[2 * track + 1] = routes.1
+    e.set_tracks(tracks)
+}
+
+/// Does nothing without Focusrite's driver, or to the first track.
+pub fn Edit.show_track(mut e: Edit, track: u64, on: bool) {
+    let .Some(driver) = e.state.driver else { return }
+    if track == 0 { return }
+    let bit: u32 = 1 << track.to_u32()
+    driver.shown = if on { driver.shown | bit } else { driver.shown & ~bit }
+    e.set_driver(driver)
+}

@@ -7,24 +7,27 @@ pub struct Link {
     pub handle: u64
     /// WinUSB's own handle.
     pub usb: u64 = 0
+    /// Focusrite's driver's name for the device, or 0 without that driver.
+    pub driver_id: u64 = 0
+    /// How many of the USB capture channels are PC apps' usual input, from the first.
+    pub heard: u64 = 8
 }
 
+/// Runs the Vocaster's commands, by whichever route reaches it.
 pub shareable service Usb {
     /// `.None` if no Vocaster One is plugged in.
     fn open() -> Option<Link> fails { DeviceError }
-    fn send(link: Link, request: u8, data: [u8]) fails { DeviceError }
-    fn receive(link: Link, request: u8, size: u64) -> Vec<u8> fails { DeviceError }
-    /// Flags of the next notification, or `.None` if none arrives within a second.
-    fn notification(link: Link) -> Option<u32> fails { DeviceError }
+    /// Runs a command and returns its reply, which must have this size.
+    fn ask(link: Link, sequence: u16, command: u32, payload: [u8], size: u64) -> Vec<u8> fails { DeviceError }
+    /// `.None` if this route has no driver settings.
+    fn read_driver(link: Link) -> Option<Driver> fails { DeviceError }
+    /// Applies what differs. Only for a route whose `read_driver` returns some.
+    fn write_driver(link: Link, driver: Driver) fails { DeviceError }
+    /// Milliseconds from a program's output back to its input, while every track carries loopback 1.
+    fn measure_latency(link: Link) -> f64 fails { Rejected }
     fn close(link: Link)
 }
 
-pub const REQUEST: u8 = 2
-pub const RESPONSE: u8 = 3
-pub const HEADER_SIZE: u64 = 16
-pub const ACK: u32 = 1
-
-pub const INIT_1: u32 = 0x0
 pub const INIT_2: u32 = 0x2
 pub const GET_METER: u32 = 0x1001
 pub const MIX_INFO: u32 = 0x2000
@@ -89,8 +92,6 @@ pub fn Device.open() -> Option<Device> needs { Usb } fails { DeviceError } {
     let .Some(link) = Usb.open()? else { return .None }
     errdefer Usb.close(link)
     let d = Device { link }
-    d.tell(INIT_1, [])?
-    d.sequence = 1
     d.firmware = std.bytes.load_u32_le(d.ask(INIT_2, [], 84)?, 8)
     d.read_memory_map()?
     let info = d.ask(MIX_INFO, [], 8)?
@@ -101,53 +102,15 @@ pub fn Device.open() -> Option<Device> needs { Usb } fails { DeviceError } {
 
 pub fn Device.close(d: Device) needs { Usb } { Usb.close(d.link) }
 
-priv fn hex(x: u32) -> str {
-    let b = std.text.Builder.from_str("0x")
-    b.push_hex(x.to_u64(), 1, .Lower)
-    b.finish()
-}
-
 priv fn Device.ask(mut d: Device, command: u32, payload: [u8], size: u64) -> Vec<u8>
     needs { Usb } fails { DeviceError } {
     let sequence = d.sequence
     d.sequence = sequence.wrapping_add(1)
-    let packet = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload.len())
-    packet.push_u32_le(command)
-    packet.push_u16_le(payload.len().to_u16())
-    packet.push_u16_le(sequence)
-    packet.push_u64_le(0)
-    packet.push_bytes(payload)
-    Usb.send(d.link, REQUEST, packet)?
-    d.wait_for_ack(command)?
-
-    let reply = Usb.receive(d.link, RESPONSE, HEADER_SIZE + size)?
-    let name = hex(command)
-    if reply.len() < HEADER_SIZE { fail broken("Command $name got a truncated reply") }
-    let length = std.bytes.load_u16_le(reply, 4).to_u64()
-    let error = std.bytes.load_u32_le(reply, 8)
-    if std.bytes.load_u32_le(reply, 0) != command || error != 0 || length != size || reply.len() != HEADER_SIZE + size {
-        fail broken("Command $name failed (error $error, size $length)")
-    }
-    // The initialise commands are sent as 1 and may be answered as 0.
-    let echoed = std.bytes.load_u16_le(reply, 6)
-    if echoed != sequence && !(sequence == 1 && echoed == 0) {
-        fail broken("Command $name got the reply to another command")
-    }
-    reply.slice(HEADER_SIZE, reply.len())
+    Usb.ask(d.link, sequence, command, payload, size)?
 }
 
 priv fn Device.tell(mut d: Device, command: u32, payload: [u8]) needs { Usb } fails { DeviceError } {
     let _ = d.ask(command, payload, 0)?
-}
-
-priv fn Device.wait_for_ack(mut d: Device, command: u32) needs { Usb } fails { DeviceError } {
-    loop {
-        let .Some(flags) = Usb.notification(d.link)? else {
-            fail broken("Command ${hex(command)} was not acknowledged")
-        }
-        // The others announce changes, but the next command's reply overwrites an unread one. `poll` finds them all.
-        if flags & ACK != 0 { return }
-    }
 }
 
 priv fn member(members: std.json.Value, name: str) -> Option<Member> {
@@ -222,8 +185,8 @@ priv fn Device.notify(mut d: Device, message: u32) needs { Usb } fails { DeviceE
 pub fn Device.read_state(mut d: Device) -> State needs { Usb } fails { DeviceError } {
     let settings = d.read_settings()?
     let mixes = d.read_mixes()?
-    let mic_only = d.read_mic_only()?
-    State { firmware: d.firmware, settings, mixes, mic_only }
+    let tracks = d.read_tracks()?
+    State { firmware: d.firmware, settings, mixes, tracks, heard: d.link.heard, driver: d.read_driver()? }
 }
 
 priv fn Device.place(d: Device, setting: Setting) -> Member fails { DeviceError } {
@@ -346,36 +309,52 @@ priv fn Device.read_routes(mut d: Device) -> Option<Vec<u32>> needs { Usb } fail
     .Some(sources)
 }
 
-priv fn capture_source(destination: u32) -> Option<u32> {
-    for channel in CAPTURE {
-        if channel.0 == destination { return .Some(channel.1) }
+/// The position of a USB capture channel in `CAPTURE`.
+priv fn capture_channel(destination: u32) -> Option<u64> {
+    for i in 0..CAPTURE.len() {
+        if CAPTURE[i].0 == destination { return .Some(i) }
     }
     .None
 }
 
-/// Whether every USB capture channel carries the mic.
-priv fn Device.read_mic_only(mut d: Device) -> Option<bool> needs { Usb } fails { DeviceError } {
-    let .Some(sources) = d.read_routes()? else { return .None }
+/// The source of each USB capture channel, or none if the routing is unknown.
+pub fn Device.read_tracks(mut d: Device) -> Vec<u32> needs { Usb } fails { DeviceError } {
+    let .Some(sources) = d.read_routes()? else { return [] }
+    let tracks = Vec.filled<u32>(CAPTURE.len(), 0)
     for i in 0..DESTINATIONS.len() {
-        if capture_source(DESTINATIONS[i]).is_some() && sources[i] != MIC { return .Some(false) }
+        if capture_channel(DESTINATIONS[i]) is .Some(channel) { tracks[channel] = sources[i] }
     }
-    .Some(true)
+    tracks
 }
 
-pub fn Device.write_mic_only(mut d: Device, on: bool) needs { Usb } fails { DeviceError, Rejected } {
+pub fn Device.read_driver(d: Device) -> Option<Driver> needs { Usb } fails { DeviceError } { Usb.read_driver(d.link)? }
+
+pub fn Device.write_driver(d: Device, driver: Driver) needs { Usb } fails { DeviceError } { Usb.write_driver(d.link, driver)? }
+
+/// Sets the source of each USB capture channel.
+pub fn Device.write_tracks(mut d: Device, tracks: [u32]) needs { Usb } fails { DeviceError, Rejected } {
     let .Some(sources) = d.read_routes()? else {
         fail Rejected { message: "Firmware ${d.firmware} has an unknown routing layout" }
     }
+    if !valid_tracks(tracks) { fail Rejected { message: "The tracks have an unknown source" } }
     let payload = std.bytes.Bytes.new()
     payload.push_u32_le(0)
     for i in 0..DESTINATIONS.len() {
-        let source = match capture_source(DESTINATIONS[i]) {
-            .Some(usual) => if on { MIC } else { usual }
-            .None => sources[i]
-        }
+        let source = match capture_channel(DESTINATIONS[i]) { .Some(channel) => tracks[channel], .None => sources[i] }
         payload.push_u32_le(source << 12 | DESTINATIONS[i])
     }
     d.tell(SET_ROUTES, payload)?
+}
+
+/// Times a few quiet clicks through the device. Until it's done, PC apps get those instead of the tracks.
+pub fn Device.measure_latency(mut d: Device) -> f64 needs { Usb, std.sys.Clock } fails { DeviceError, Rejected } {
+    let tracks = d.read_tracks()?
+    if !valid_tracks(tracks) { fail Rejected { message: "The tracks have an unknown source, so they couldn't be put back" } }
+    d.write_tracks([Source.Loopback1.label().routes.0 for _ in CAPTURE])?
+    std.sys.Clock.sleep(std.time.millis(LAG_MS))
+    let measured = try Usb.measure_latency(d.link)
+    d.write_tracks(tracks)?
+    measured?
 }
 
 pub fn Device.read_meters(mut d: Device) -> Vec<u32> needs { Usb } fails { DeviceError } {

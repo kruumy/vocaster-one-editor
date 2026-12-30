@@ -1,0 +1,128 @@
+/// Runs commands through Focusrite's own Windows driver, which owns the whole device and does the framing itself.
+namespace vocaster
+
+priv const DRIVER_SERVICE: str = "FocusriteUsbSwRoot"
+priv const START: u32 = 0x222000
+priv const RUN: u32 = 0x222008
+/// Commands to the driver itself rather than to a device.
+priv const ATTACH: u32 = 0x400001
+priv const DETACH: u32 = 0x400002
+priv const DRIVER_INFO: u32 = 0x400004
+priv const SET_BUFFER: u32 = 0x400009
+/// Commands about a device that the driver answers itself.
+priv const LATENCY: u32 = 0x40100D
+/// Which stereo pairs Windows shows: bits 0-15 for playback, 16-30 for capture.
+priv const PAIRS: u32 = 0x40101C
+priv const SET_PAIRS: u32 = 0x80000000
+priv const CAPTURE_PAIRS: u32 = 16
+priv const SET_SAFE_MODE: u32 = 0x40101E
+priv const DRIVER_INFO_SIZE: u64 = 0x58
+priv const DEVICE_IDS: u64 = 0x28
+priv const DEVICE_COUNT: u64 = 0x50
+priv const SAMPLE_RATE: u64 = 0xC
+priv const BUFFER: u64 = 0x14
+/// The driver gives Windows' apps one stereo input.
+priv const DRIVER_HEARD: u64 = 2
+
+/// The driver's kernel object name, or `.None` if it isn't installed.
+pub fn find_driver() -> Option<str> needs { CfgMgr } { object_name(DRIVER_SERVICE, PRESENT_BY_SERVICE) }
+
+/// `.None` if the driver has no device.
+pub fn open_driver(name: str) -> Option<Link> needs { Kernel32 } fails { DeviceError } {
+    let link = Link { handle: open_object("$name\\PAL", 0, 0)?, heard: DRIVER_HEARD }
+    errdefer close_driver(link)
+    let _ = control(link, START, [], 16)?
+    let _ = ask_driver(link, ATTACH, [], 0)?
+    let info = run(link, DRIVER_INFO, [], DRIVER_INFO_SIZE)?
+    let count = std.bytes.load_u32_le(info, 8 + DEVICE_COUNT)
+    if count == 0 {
+        close_driver(link)
+        return .None
+    }
+    // The IDs don't say which device is which.
+    if count > 1 { fail broken("Unplug your other Focusrite devices to edit the Vocaster") }
+    link.driver_id = std.bytes.load_u64_le(info, 8 + DEVICE_IDS)
+    .Some(link)
+}
+
+pub fn ask_driver(link: Link, command: u32, payload: [u8], size: u64) -> Vec<u8> needs { Kernel32 } fails { DeviceError } {
+    let reply = run(link, command, payload, size)?
+    let length = std.bytes.load_u32_le(reply, 4).to_u64()
+    if length != size { fail broken("Command ${hex(command)} failed (size $length)") }
+    reply.slice(8, reply.len())
+}
+
+/// The driver's own settings, from its information, latency and channel pairs.
+pub fn driver_state(link: Link) -> Driver needs { Kernel32 } fails { DeviceError } {
+    let info = run(link, DRIVER_INFO, [], DRIVER_INFO_SIZE)?
+    let buffer = std.bytes.load_u32_le(info, 8 + BUFFER)
+    let query = std.bytes.Bytes.with_capacity(20)
+    query.push_u32_le(std.bytes.load_u32_le(info, 8 + SAMPLE_RATE))
+    query.push_u32_le(buffer)
+    // The driver fills in the two latencies and safe mode.
+    for _ in 0..3 { query.push_u32_le(0) }
+    let latency = ask_driver(link, LATENCY, query, 20)?
+    Driver {
+        buffer
+        safe_mode: std.bytes.load_u32_le(latency, 16) != 0
+        shown: pairs(link, 0)? >> CAPTURE_PAIRS & 0x7FFF
+        round_trip: std.bytes.load_u32_le(latency, 8) + std.bytes.load_u32_le(latency, 12)
+    }
+}
+
+pub fn change_driver(link: Link, driver: Driver) needs { Kernel32 } fails { DeviceError } {
+    let now = driver_state(link)?
+    if driver.buffer != now.buffer {
+        // This one isn't about a device.
+        let _ = ask_driver(Link { handle: link.handle }, SET_BUFFER, word(driver.buffer), 0)?
+    }
+    if driver.safe_mode != now.safe_mode {
+        // The driver reports an error even when this works, so only reading it back tells.
+        let _ = ask_driver(link, SET_SAFE_MODE, word(if driver.safe_mode { 1 } else { 0 }), 0) catch { DeviceError { .. } => [] }
+        if driver_state(link)?.safe_mode != driver.safe_mode { fail broken("The driver didn't change safe mode") }
+    }
+    if driver.shown != now.shown {
+        let _ = pairs(link, SET_PAIRS | driver.shown << CAPTURE_PAIRS | pairs(link, 0)? & 0xFFFF)?
+    }
+}
+
+/// Shows these stereo pairs in Windows, or changes nothing if it's 0. Returns the ones it shows.
+priv fn pairs(link: Link, shown: u32) -> u32 needs { Kernel32 } fails { DeviceError } {
+    std.bytes.load_u32_le(ask_driver(link, PAIRS, word(shown), 4)?, 0)
+}
+
+priv fn word(x: u32) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(4)
+    data.push_u32_le(x)
+    data
+}
+
+pub fn close_driver(link: Link) needs { Kernel32 } {
+    // Closing the handle is what matters, and an unplugged device can't answer.
+    let _ = run(Link { handle: link.handle }, DETACH, [], 0) ?? []
+    let _ = Kernel32.close_handle(link.handle)
+}
+
+/// The reply with its header: `u32 error, u32 size`.
+priv fn run(link: Link, command: u32, payload: [u8], size: u64) -> Vec<u8> needs { Kernel32 } fails { DeviceError } {
+    let request = std.bytes.Bytes.with_capacity(16 + payload.len())
+    request.push_u64_le(link.driver_id)
+    request.push_u16_le((command >> 12).to_u16())
+    request.push_u16_le((command & 0xFFF).to_u16())
+    request.push_u32_le(0)
+    request.push_bytes(payload)
+    let reply = control(link, RUN, request, 8 + size)?
+    let error = std.bytes.load_u32_le(reply, 0)
+    if error != 0 { fail broken("Command ${hex(command)} failed (error $error)") }
+    reply
+}
+
+priv fn control(link: Link, code: u32, request: [u8], size: u64) -> Vec<u8> needs { Kernel32 } fails { DeviceError } {
+    let done: u32 = 0
+    let reply = Vec.filled<u8>(size, 0)
+    if Kernel32.device_control(link.handle, code, request, request.len().to_u32(), mut reply, size.to_u32(), mut done, 0) == 0 {
+        fail failure("Can't reach the Vocaster through Focusrite's driver")
+    }
+    if done.to_u64() != size { fail broken("Focusrite's driver gave a truncated reply") }
+    reply
+}

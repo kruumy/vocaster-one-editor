@@ -13,6 +13,8 @@ pub struct Session {
     pub problem: str = ""
     /// Why the last change was refused.
     pub refusal: str = ""
+    /// The last measured latency in milliseconds, until something that affects it changes.
+    pub latency: Option<f64> = .None
     priv device: Option<Device> = .None
     priv retry_at: u64 = 0
     /// When to store what's unsaved.
@@ -53,6 +55,7 @@ pub fn Session.attach(mut s: Session, move found: Result<Option<Found>, DeviceEr
         .Ok(.Some(Found { device, state })) => {
             s.edit.pending.clear()
             s.edit.state = state
+            s.latency = .None
             s.read_again_at = .None
             s.device = .Some(device)
         }
@@ -68,27 +71,51 @@ pub fn Session.tick(mut s: Session, now: u64) needs { Usb, std.sys.Clock } {
         s.advance(mut d, now)?
         s.device = .Some(d)
     } catch {
-        DeviceError { message } => {
-            d.close()
-            s.problem = message
-            s.retry_at = now + RETRY_NS
+        DeviceError { message } => s.disconnect(d, move message, now)
+    }
+}
+
+priv fn Session.disconnect(mut s: Session, d: Device, move message: str, now: u64) needs { Usb } {
+    d.close()
+    s.problem = message
+    s.retry_at = now + RETRY_NS
+}
+
+/// Takes about three seconds.
+pub fn Session.measure_latency(mut s: Session, now: u64) needs { Usb, std.sys.Clock } {
+    let .Some(d) = std.mem.take(mut s.device) else { return }
+    s.refusal = ""
+    try {
+        // Unsent track changes would be overwritten.
+        s.send(mut d, now)?
+        if s.refusal.is_empty() { s.latency = .Some(d.measure_latency()?) }
+        s.device = .Some(d)
+    } catch {
+        Rejected { message } => {
+            s.refusal = message
+            s.device = .Some(d)
         }
+        DeviceError { message } => s.disconnect(d, move message, now)
+    }
+}
+
+/// Sends the pending changes. If one is refused, says why and goes back to what the device has.
+priv fn Session.send(mut s: Session, mut d: Device, now: u64) needs { Usb, std.sys.Clock } fails { DeviceError } {
+    if s.edit.pending.is_empty() { return }
+    s.refusal = ""
+    s.read_again_at = .Some(now + LAG_NS)
+    s.save_at = now + SAVE_DELAY_NS
+    try { s.edit.flush(mut d)? } catch {
+        Rejected { message } => {
+            s.refusal = message
+            s.edit.state = d.read_state()?
+        }
+        _ => ?
     }
 }
 
 priv fn Session.advance(mut s: Session, mut d: Device, now: u64) needs { Usb, std.sys.Clock } fails { DeviceError } {
-    if s.edit.pending.len() > 0 {
-        s.refusal = ""
-        s.read_again_at = .Some(now + LAG_NS)
-        s.save_at = now + SAVE_DELAY_NS
-        try { s.edit.flush(mut d)? } catch {
-            Rejected { message } => {
-                s.refusal = message
-                s.edit.state = d.read_state()?
-            }
-            _ => ?
-        }
-    }
+    s.send(mut d, now)?
     let measuring = s.edit.state.is_on(.AutoGain)
     if s.read_again_at is .Some(due) {
         // Until then the device may still show the old values.

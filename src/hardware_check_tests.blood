@@ -1,7 +1,7 @@
 namespace vocaster.hardware_check
 
 test "passes on the simulator and restores it" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed, std.sys.Stdio.Capture } {
         let before = vocaster.Simulator.mixes()
         let passed = check_device()?
         assert std.sys.Stdio.Capture.stderr_text()?.contains(" 0 failed")
@@ -11,10 +11,18 @@ test "passes on the simulator and restores it" {
 }
 
 test "leaves a mixer it doesn't know alone" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed, std.sys.Stdio.Capture } {
         vocaster.Simulator.resize_mixes(9)
         let before = vocaster.Simulator.mixes()
         assert check_device()?
         assert vocaster.Simulator.mixes() == before
+    }
+}
+
+test "restores the driver's settings too" {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Driven, std.sys.Stdio.Capture } {
+        let before = vocaster.Simulator.driver()
+        assert check_device()?
+        assert vocaster.Simulator.driver() == before
     }
 }

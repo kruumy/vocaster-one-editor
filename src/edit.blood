@@ -5,7 +5,8 @@ namespace vocaster
 pub enum Target {
     Setting(Setting)
     Mix(u64)
-    MicOnly
+    Tracks
+    Driver
 }
 
 /// How long the device may take to show a change in its settings.
@@ -19,7 +20,7 @@ pub struct Edit {
     pub unsaved: bool = false
 }
 
-priv fn Edit.touch(mut e: Edit, target: Target) {
+pub fn Edit.touch(mut e: Edit, target: Target) {
     if !e.pending.contains(target) { e.pending.push(target) }
 }
 
@@ -35,9 +36,11 @@ pub fn Edit.switch(mut e: Edit, key: Setting, on: bool) { e.set_value(key, if on
 
 pub fn Edit.toggle(mut e: Edit, key: Setting) { e.switch(key, !e.state.is_on(key)) }
 
-pub fn Edit.set_mic_only(mut e: Edit, on: bool) {
-    e.state.mic_only = .Some(on)
-    e.touch(.MicOnly)
+/// Does nothing without Focusrite's driver.
+pub fn Edit.set_driver(mut e: Edit, driver: Driver) {
+    if e.state.driver.is_none() { return }
+    e.state.driver = .Some(driver)
+    e.touch(.Driver)
 }
 
 priv fn Edit.send(mut e: Edit, mut d: Device, target: Target) needs { Usb } fails { DeviceError, Rejected } {
@@ -52,9 +55,13 @@ priv fn Edit.send(mut e: Edit, mut d: Device, target: Target) needs { Usb } fail
             d.write_mix(mix, e.state.mixes[mix])?
             e.unsaved = true
         }
-        .MicOnly => {
-            d.write_mic_only(e.state.mic_only ?? false)?
+        .Tracks => {
+            d.write_tracks(e.state.tracks)?
             e.unsaved = true
+        }
+        .Driver => {
+            if e.state.driver is .Some(driver) { d.write_driver(driver)? }
+            e.state.driver = d.read_driver()?
         }
     }
 }
@@ -112,7 +119,12 @@ pub fn Edit.load(mut e: Edit, file: SettingsFile) {
         e.state.mixes = file.mixes.clone()
         for mix in 0..MIX_COUNT { e.touch(.Mix(mix)) }
     }
-    if e.state.mic_only.is_some() && file.mic_only is .Some(on) { e.set_mic_only(on) }
+    if e.state.tracks.is_empty() { return }
+    if !file.tracks.is_empty() {
+        e.set_tracks(file.tracks.clone())
+    } else if file.mic_only is .Some(on) {
+        e.set_tracks(e.state.usual_tracks(on))
+    }
 }
 
 // --- Mixer ---

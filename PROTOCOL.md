@@ -1,6 +1,6 @@
 # Vocaster One control protocol
 
-Sources: the Linux `mixer_scarlett2.c` driver, Vocaster Hub's binary, and a Vocaster One on firmware 1749.
+Sources: the Linux `mixer_scarlett2.c` driver, Vocaster Hub's binary, Focusrite's `FocusritePal64.dll`, and a Vocaster One on firmware 1749.
 
 ## Transport
 
@@ -11,6 +11,33 @@ USB `1235:8216`, interface 3 (vendor class; bound to WinUSB on Windows, to nothi
    Only one unread message is kept, so the next command's acknowledgement overwrites a report nobody was waiting for.
    The editor ignores the reports and polls the settings instead.
 3. Control IN `A1 03`: the same header, then the response.
+
+### Through Focusrite's Windows driver
+
+Driver 4.119 takes over the whole device, so interface 3 is gone. It does the framing itself and offers the same commands on
+the `\PAL` object of its root device (service `FocusriteUsbSwRoot`), through `DeviceIoControl`:
+
+1. `0x222000` starts a session: 16 bytes back.
+2. `0x222008` runs a command: `u64 device, u16 command >> 12, u16 command & 0xFFF, u32 0`, then the payload. The reply is
+   `u32 error, u32 size`, then the response.
+3. `0x22200C` waits for a notification. The editor doesn't use it.
+
+Commands `0x400xxx`, with device 0, are for the driver itself: `0x400001` attaches, `0x400002` detaches, and `0x400004` returns
+88 bytes with the device IDs (`u64`) at 40 and their count (`u32`) at 80. Attach first, or everything fails with Windows error 1.
+
+The driver's own settings, all `u32`. The first two take device 0, the others the device ID:
+
+| Command | Payload | Response |
+| --- | --- | --- |
+| `0x400004` | | among the above: sample rate at 12, buffer size at 20, its limits (16 and 1024) at 24 and 28 |
+| `0x400009` set buffer size | samples; any number within the limits | |
+| `0x40100d` latency | rate, buffer size, 0, 0, 0 | rate, buffer size, two latencies in samples, safe mode |
+| `0x40101c` Windows' channel pairs | 0 to read; or bit 31, with playback pairs from bit 0 and capture pairs from 16 | the pairs |
+| `0x40101e` set safe mode | 0 or 1 | error `0xc0000001` even when it works |
+
+It only accepts 48 kHz for the Vocaster One. The setters come from Focusrite's Notifier. Those for the buffer and safe mode work on a device; showing pairs hasn't been tried yet.
+
+### Commands
 
 | Command | Payload | Response |
 | --- | --- | --- |
@@ -53,6 +80,9 @@ Firmware 1749 has 21 routes; asking for more returns stale data without an error
 
 Windows' own USB audio driver exposes these as one 8-channel microphone without a speaker layout. OBS mixes that down like 7.1,
 so the mic leans left and desktop audio leaks in. "Mic only" routes the mic to all eight, which mixes down centered at full level.
+
+Focusrite's driver gives Windows' apps only channels 1 and 2, as "Video Call L + R". Desktop audio can't leak in, but the mic is
+on the left and aux on the right, so there "Mic only" routes the mic to just those two. The channel pairs above show the others.
 
 Meter *n* reads the *n*th route's destination, in the routing table's order. Destinations fed by `0x306` read zero; use meter 0,
 the mic before Enhance.

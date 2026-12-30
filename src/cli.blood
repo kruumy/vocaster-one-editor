@@ -36,6 +36,13 @@ pub enum Command {
         @cli.Command(positional: true, help: "-60 (off) to 6 dB, mute or unmute", allow_hyphen_values: true)
         level: str
     }
+    /// Set what a stereo track to the PC carries, such as `track 2 show-mix`, or whether PC apps see it
+    Track {
+        @cli.Command(positional: true, help: "1, 2, 3 or 4")
+        number: u64
+        @cli.Command(positional: true, help: "mic, mic-aux, aux, raw-mic, loopback1, loopback2, show-mix, nothing, show or hide")
+        value: str
+    }
     /// Change one EQ band
     Band {
         @cli.Command(positional: true, help: "1, 2 or 3")
@@ -61,6 +68,8 @@ pub enum Command {
         @cli.Command(help: "Keep going until Ctrl+C")
         watch: bool
     }
+    /// Time sound from a program through the Vocaster and back. Interrupts the mic for three seconds
+    Latency {}
     /// Save every setting to a file
     Export {
         @cli.Command(positional: true, help: "File to write")
@@ -111,6 +120,14 @@ priv fn preset_named(name: str) -> vocaster.dsp.Preset fails { Rejected } {
     }
 }
 
+priv fn source_named(id: str) -> Source fails { Rejected } {
+    for source in SOURCES {
+        if source.label().id == id { return source }
+    }
+    let ids: Vec<str> = [source.label().id.clone() for source in SOURCES]
+    fail Rejected { message: "No source is called \"$id\". There are: ${std.text.join(ids, ", ")}" }
+}
+
 pub fn Strip.text(s: Strip) -> str {
     let level = if s.level <= vocaster.dsp.MIN_DB { "off" } else { "${short(s.level)} dB" }
     if s.muted { "muted ($level)" } else { level }
@@ -127,13 +144,23 @@ priv fn band_text(band: vocaster.dsp.Band) -> str {
 
 pub fn State.report(s: State) -> str {
     let lines: Vec<str> = ["Vocaster One, firmware ${s.firmware}", ""]
-    for k in KNOBS { lines.push("${pad(k.label().name, 18)}${s.knob_text(k)}") }
+    for k in KNOBS {
+        if s.has_knob(k) { lines.push("${pad(k.label().name, 18)}${s.knob_text(k)}") }
+    }
+    if s.driver is .Some(driver) { lines.push("${pad("round trip", 18)}${driver.delay_text()}") }
     lines.push("")
     let bands = s.bands()
     for i in 0..bands.len() { lines.push("${pad("band ${i + 1}", 18)}${band_text(bands[i])}") }
     if s.mixer_supported() {
         lines.push("")
         for c in CHANNELS { lines.push("${pad("mix ${channel_id(c)}", 18)}${s.strip(c).text()}") }
+    }
+    if !s.tracks.is_empty() {
+        lines.push("")
+        for track in 0..TRACK_COUNT {
+            let hidden = if s.is_shown(track) { "" } else { " (hidden from PC apps)" }
+            lines.push("${pad("track ${track + 1}", 18)}${s.track_name(track)}$hidden")
+        }
     }
     std.text.join(lines, "\n")
 }
@@ -150,6 +177,13 @@ pub fn Edit.apply(mut e: Edit, command: Command) fails { Rejected } {
         .Set { name, value } => {
             let k = knob_named(name)?
             let x = k.parse(value)?
+            if !e.state.has_knob(k) {
+                fail Rejected { message: if k is .MicOnly {
+                    "This firmware's routing is unknown"
+                } else {
+                    "$name needs Focusrite's Windows driver"
+                } }
+            }
             if k.is_part_of_enhance() && x != 0.0 && !e.state.is_on(.Enhance) {
                 fail Rejected { message: "$name is part of Enhance. Turn that on first: set enhance on" }
             }
@@ -172,6 +206,14 @@ pub fn Edit.apply(mut e: Edit, command: Command) fails { Rejected } {
                 }
             }
             e.set_strip(c, strip)
+        }
+        .Track { number, value } => {
+            check_range("track", number.to_f64(), 1.0, TRACK_COUNT.to_f64())?
+            if e.state.tracks.is_empty() { fail Rejected { message: "This firmware's routing is unknown" } }
+            if value != "show" && value != "hide" { return e.set_track(number - 1, source_named(value)?) }
+            if e.state.driver.is_none() { fail Rejected { message: "Hiding tracks needs Focusrite's Windows driver" } }
+            if number == 1 { fail Rejected { message: "Track 1 is always shown" } }
+            e.show_track(number - 1, value == "show")
         }
         .Band { number, shape, freq, gain, q } => {
             check_range("band", number.to_f64(), 1.0, 3.0)?
@@ -249,7 +291,10 @@ pub fn run_command(command: Command) -> bool
         .Status { json } => {
             say(if json { SettingsFile.of(e.state).to_json().trim() } else { e.state.report() })?
         }
-        .Get { name } => say(e.state.knob_text(knob_named(name)?))?
+        .Get { name } => {
+            let k = knob_named(name)?
+            say(if e.state.has_knob(k) { e.state.knob_text(k) } else { "unavailable" })?
+        }
         .Export { path } => std.sys.write_text(path, SettingsFile.of(e.state).to_json())?
         .Meters { watch } => {
             say(meter_line(d.read_meters()?))?
@@ -259,6 +304,10 @@ pub fn run_command(command: Command) -> bool
             }
         }
         .AutoGain => return run_auto_gain(mut d)?
+        .Latency => {
+            say("${std.text.fmt_f64_fixed(d.measure_latency()?, 1)} ms from a program's output back to its input")?
+            if e.state.driver is .Some(driver) { say("The driver itself reports ${driver.delay_text()}")? }
+        }
         .Import { allow_phantom, .. } => {
             let .Some(settings) = file else { return false }
             if settings.turns_on_phantom(e.state) && !allow_phantom {

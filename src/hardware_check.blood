@@ -25,7 +25,10 @@ priv fn other_value(state: vocaster.State, knob: vocaster.Knob) -> f64 {
     match knob.label().kind {
         .Switch => 1.0 - now
         .Rumble => if now == 60.0 { 80.0 } else { 60.0 }
-        .Number(range) => if now >= range.high - 2.0 { now - 2.0 } else { now + 2.0 }
+        .Number(range) => {
+            let change = std.num.max(2.0, range.step)
+            if now >= range.high - change { now - change } else { now + change }
+        }
     }
 }
 
@@ -41,7 +44,7 @@ priv fn Check.run(mut c: Check) needs { vocaster.Usb, std.sys.Clock, std.sys.Std
         }
     }
     for knob in vocaster.KNOBS {
-        if knob is .Phantom | .Enhance || (knob is .MicOnly && c.edit.state.mic_only.is_none()) { continue }
+        if knob is .Phantom | .Enhance || !c.edit.state.has_knob(knob) { continue }
         let want = other_value(c.edit.state, knob)
         c.edit.set_knob(knob, want)
         c.sync()?
@@ -63,6 +66,13 @@ priv fn Check.run(mut c: Check) needs { vocaster.Usb, std.sys.Clock, std.sys.Std
         c.sync()?
         c.expect("mute ${channel.wiring().name}", c.edit.state.strip(channel).text(), muted.text())
     }
+    if !c.edit.state.tracks.is_empty() {
+        for source in vocaster.SOURCES {
+            c.edit.set_track(3, source)
+            c.sync()?
+            c.expect("track 4", c.edit.state.track_name(3), source.label().name)
+        }
+    }
     c.edit.toggle(.AutoGain)
     c.sync()?
     c.expect("auto gain starts", "${c.edit.state.is_on(.AutoGain)}", "true")
@@ -81,6 +91,7 @@ priv fn check_device() -> bool
     let state = device.read_state()?
     state.check_gain_is_settled()?
     let before = vocaster.SettingsFile.of(state)
+    let driver = state.driver
     let c = Check { device: device.clone(), edit: vocaster.Edit { state } }
     c.run() catch {
         vocaster.DeviceError { message } | vocaster.Rejected { message } => {
@@ -89,7 +100,9 @@ priv fn check_device() -> bool
         }
     }
     c.edit.load(before)
+    if driver is .Some(driver) { c.edit.set_driver(driver) }
     c.sync()?
+    c.expect("restored driver", "${c.edit.state.driver}", "$driver")
     c.expect("restored settings", vocaster.SettingsFile.of(c.edit.state).to_json(), before.to_json())
     std.sys.Stdio.eprintln("${c.passed} passed, ${c.failed} failed")
     c.failed == 0
@@ -108,8 +121,8 @@ priv fn exit_status() -> u8 needs { vocaster.Usb, std.sys.Clock, std.sys.Stdio }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     if std.os.target() is .Windows {
-        provide { vocaster.Foreign, vocaster.Usb.WinUsb } { exit_status() }
+        provide { vocaster.Foreign, vocaster.Wire.WinUsb, vocaster.Usb.Windows } { exit_status() }
     } else {
-        provide { vocaster.NativeUsb, vocaster.Usb.Native } { exit_status() }
+        provide { vocaster.NativeUsb, vocaster.Wire.Native, vocaster.Usb.Framed } { exit_status() }
     }
 }

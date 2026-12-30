@@ -6,12 +6,14 @@ pub enum Knob {
     Gain, Mute, Phantom, AutoGainTarget
     Enhance, RumbleCut, Compression, Threshold, Ratio, Knee, Attack, Release, Makeup, EqOn
     MicOnly, SpeakerMute, PhantomPersist, WelcomeDisk
+    Buffer, SafeMode
 }
 
-pub const KNOBS: [Knob; 18] = [
+pub const KNOBS: [Knob; 20] = [
     .Gain, .Mute, .Phantom, .AutoGainTarget,
     .Enhance, .RumbleCut, .Compression, .Threshold, .Ratio, .Knee, .Attack, .Release, .Makeup, .EqOn,
     .MicOnly, .SpeakerMute, .PhantomPersist, .WelcomeDisk,
+    .Buffer, .SafeMode,
 ]
 
 pub struct Range { pub low: f64, pub high: f64, pub step: f64 = 1.0, pub unit: str }
@@ -54,6 +56,11 @@ pub fn Knob.label(k: Knob) -> Label {
         .SpeakerMute => Label { name: "mute-speakers", about: "speaker mute; headphones keep working" }
         .PhantomPersist => Label { name: "keep-48v", about: "leave 48V on after a power cycle" }
         .WelcomeDisk => Label { name: "welcome-disk", about: "show the Vocaster disk; applies after replugging" }
+        .Buffer => Label {
+            name: "buffer", about: "driver's block size; needs Focusrite's driver"
+            kind: .Number(Range { low: 16.0, high: 1024.0, step: 16.0, unit: "samples" })
+        }
+        .SafeMode => Label { name: "safe-mode", about: "more delay for fewer dropouts; needs Focusrite's driver" }
     }
 }
 
@@ -75,6 +82,15 @@ pub fn Knob.is_part_of_enhance(k: Knob) -> bool {
     k is .RumbleCut | .Compression | .Threshold | .Ratio | .Knee | .Attack | .Release | .Makeup | .EqOn
 }
 
+/// Whether this knob does anything on this connection.
+pub fn State.has_knob(s: State, k: Knob) -> bool {
+    match k {
+        .MicOnly => s.mic_only().is_some()
+        .Buffer | .SafeMode => s.driver.is_some()
+        _ => true
+    }
+}
+
 pub fn State.knob_value(s: State, k: Knob) -> f64 {
     let c = s.compressor()
     match k {
@@ -88,8 +104,10 @@ pub fn State.knob_value(s: State, k: Knob) -> f64 {
         .Attack => c.attack
         .Release => c.release
         .Makeup => c.makeup
-        .MicOnly => if s.mic_only == .Some(true) { 1.0 } else { 0.0 }
+        .MicOnly => if s.mic_only() == .Some(true) { 1.0 } else { 0.0 }
         .SpeakerMute => if s.speakers_muted() { 1.0 } else { 0.0 }
+        .Buffer => if s.driver is .Some(driver) { driver.buffer.to_f64() } else { 0.0 }
+        .SafeMode => if s.driver is .Some(driver) && driver.safe_mode { 1.0 } else { 0.0 }
         _ => if k.setting() is .Some(setting) { s.value(setting).to_f64() } else { 0.0 }
     }
 }
@@ -110,6 +128,8 @@ pub fn Edit.set_knob(mut e: Edit, k: Knob, x: f64) {
         .Makeup => e.set_compressor(vocaster.dsp.Compressor { makeup: x, ..c })
         .MicOnly => e.set_mic_only(x != 0.0)
         .SpeakerMute => e.mute_speakers(x != 0.0)
+        .Buffer => { if e.state.driver is .Some(driver) { e.set_driver(Driver { buffer: x.round().to_u32(), ..driver }) } }
+        .SafeMode => { if e.state.driver is .Some(driver) { e.set_driver(Driver { safe_mode: x != 0.0, ..driver }) } }
         _ => { if k.setting() is .Some(setting) { e.switch(setting, x != 0.0) } }
     }
 }

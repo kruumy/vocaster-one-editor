@@ -16,7 +16,7 @@ test "graph coordinates invert" {
 }
 
 test "phantom power and reset need a yes" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         app.update(.Set { knob: .Phantom, value: 1.0 }, 1)
         assert app.question == .Some(.Phantom)
@@ -41,7 +41,7 @@ test "phantom power and reset need a yes" {
 }
 
 test "dragging the knob follows from where it was grabbed" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         app.update(.GainDrag { grabbed: true, up: 0.0 }, 1)
         app.update(.GainDrag { grabbed: false, up: 30.0 }, 2)
@@ -54,7 +54,7 @@ test "dragging the knob follows from where it was grabbed" {
 }
 
 test "dragging on the graph moves the nearest band" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         let y = PLOT.y(5.0)
         app.update(.EqDrag { grabbed: true, x: PLOT.x(1900.0), y: PLOT.y(1.0), plot: PLOT }, 1)
@@ -69,7 +69,7 @@ test "dragging on the graph moves the nearest band" {
 }
 
 test "half-typed numbers stay, and only usable ones are sent" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         app.update(.Type { band: 0, field: .Freq, text: "3" }, 1)
         assert app.field_text(0, .Freq) == "3"
@@ -87,7 +87,7 @@ test "half-typed numbers stay, and only usable ones are sent" {
 }
 
 test "auto gain keeps the gain to itself" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         app.update(.AutoGain, 1)
         app.update(.Set { knob: .Gain, value: 3.0 }, 2)
@@ -109,7 +109,7 @@ test "auto gain keeps the gain to itself" {
 }
 
 test "a question goes away with the device" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         app.update(.Ask(.Reset), 1)
         assert app.question == .Some(.Reset)
@@ -121,7 +121,7 @@ test "a question goes away with the device" {
 }
 
 test "meters fall smoothly, and the peak holds" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         let app = opened()
         for i in 0..40 { app.update(.Tick, i) }
         let loud = app.levels[0]
@@ -138,12 +138,26 @@ test "meters fall smoothly, and the peak holds" {
 }
 
 test "nothing happens without a device" {
-    provide { std.sys.Clock.Test, vocaster.Usb.Simulated } {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Framed } {
         vocaster.Simulator.plug(false)
         let app = opened()
         app.update(.Preset(.Radio), 1)
         app.update(.AutoGain, 2)
         assert app.session.edit.pending.is_empty()
         assert !app.session.connected()
+    }
+}
+
+test "tracks and driver settings follow the clicks" {
+    provide { std.sys.Clock.Test, vocaster.Wire.Simulated, vocaster.Usb.Driven } {
+        let app = opened()
+        app.update(.PickTrack(1), 1)
+        app.update(.Carry(.ShowMix), 2)
+        app.update(.ShowTrack { track: 1, on: true }, 3)
+        app.update(.Set { knob: .Buffer, value: 128.0 }, 4)
+        app.update(.Tick, 5)
+        assert vocaster.Simulator.captured()[2] == 0x304
+        assert vocaster.Simulator.driver().shown == 0b11
+        assert vocaster.Simulator.driver().buffer == 128
     }
 }

@@ -1,0 +1,88 @@
+/// Runs commands over bare USB transfers, with the headers and acknowledgements of PROTOCOL.md.
+namespace vocaster
+
+/// The control interface's USB transfers.
+pub shareable service Wire {
+    /// `.None` if no Vocaster One is plugged in.
+    fn open() -> Option<Link> fails { DeviceError }
+    fn send(link: Link, request: u8, data: [u8]) fails { DeviceError }
+    fn receive(link: Link, request: u8, size: u64) -> Vec<u8> fails { DeviceError }
+    /// Flags of the next notification, or `.None` if none arrives within a second.
+    fn notification(link: Link) -> Option<u32> fails { DeviceError }
+    fn close(link: Link)
+}
+
+pub const REQUEST: u8 = 2
+pub const RESPONSE: u8 = 3
+pub const HEADER_SIZE: u64 = 16
+pub const ACK: u32 = 1
+pub const INIT_1: u32 = 0x0
+
+priv fn hex(x: u32) -> str {
+    let b = std.text.Builder.from_str("0x")
+    b.push_hex(x.to_u64(), 1, .Lower)
+    b.finish()
+}
+
+/// Opens the device and restarts its sequence numbers.
+pub fn open_wire() -> Option<Link> needs { Wire } fails { DeviceError } {
+    let .Some(link) = Wire.open()? else { return .None }
+    errdefer Wire.close(link)
+    let _ = ask_wire(link, 1, INIT_1, [], 0)?
+    .Some(link)
+}
+
+pub fn ask_wire(link: Link, sequence: u16, command: u32, payload: [u8], size: u64) -> Vec<u8>
+    needs { Wire } fails { DeviceError } {
+    let packet = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload.len())
+    packet.push_u32_le(command)
+    packet.push_u16_le(payload.len().to_u16())
+    packet.push_u16_le(sequence)
+    packet.push_u64_le(0)
+    packet.push_bytes(payload)
+    Wire.send(link, REQUEST, packet)?
+    wait_for_ack(link, command)?
+
+    let reply = Wire.receive(link, RESPONSE, HEADER_SIZE + size)?
+    let name = hex(command)
+    if reply.len() < HEADER_SIZE { fail broken("Command $name got a truncated reply") }
+    let length = std.bytes.load_u16_le(reply, 4).to_u64()
+    let error = std.bytes.load_u32_le(reply, 8)
+    if std.bytes.load_u32_le(reply, 0) != command || error != 0 || length != size || reply.len() != HEADER_SIZE + size {
+        fail broken("Command $name failed (error $error, size $length)")
+    }
+    // The initialise commands are sent as 1 and may be answered as 0.
+    let echoed = std.bytes.load_u16_le(reply, 6)
+    if echoed != sequence && !(sequence == 1 && echoed == 0) {
+        fail broken("Command $name got the reply to another command")
+    }
+    reply.slice(HEADER_SIZE, reply.len())
+}
+
+priv fn wait_for_ack(link: Link, command: u32) needs { Wire } fails { DeviceError } {
+    loop {
+        let .Some(flags) = Wire.notification(link)? else {
+            fail broken("Command ${hex(command)} was not acknowledged")
+        }
+        // The others announce changes, but the next command's reply overwrites an unread one. `poll` finds them all.
+        if flags & ACK != 0 { return }
+    }
+}
+
+pub layer Usb.Framed: Usb needs { Wire } {
+    fn open() -> Option<Link> fails { DeviceError } { open_wire()? }
+
+    fn ask(link: Link, sequence: u16, command: u32, payload: [u8], size: u64) -> Vec<u8> fails { DeviceError } {
+        ask_wire(link, sequence, command, payload, size)?
+    }
+
+    fn read_driver(link: Link) -> Option<Driver> fails { DeviceError } { .None }
+
+    fn write_driver(link: Link, driver: Driver) fails { DeviceError } {}
+
+    fn measure_latency(link: Link) -> f64 fails { Rejected } {
+        fail Rejected { message: "Latency can only be measured on Windows" }
+    }
+
+    fn close(link: Link) { Wire.close(link) }
+}
